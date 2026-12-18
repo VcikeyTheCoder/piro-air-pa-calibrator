@@ -76,6 +76,8 @@ class Settings:
     fail_pa: float = 0.02         # applied when an auto run gives no usable result
     reuse_hours: float = 0.0      # auto: reuse a matching result this recent
     restrict: int = 1             # 0 = run where the nozzle is, no Z check
+    flow_ratio: float = 1.0       # auto PA: slicer flow ratio already in fast_flow (stored only)
+    slicer_flow: float = 0.0      # auto PA: outer wall flow the slicer sent, before it (stored only)
 
     @classmethod
     def from_config(cls, config):
@@ -195,6 +197,10 @@ class Settings:
             raise PAError("AREA_WINDOW must be 0.05 to 0.5 s")
         if not 3 <= self.max_values <= SEARCH_MAX_TRAINS:
             raise PAError("MAX_VALUES must be 3 to %d" % SEARCH_MAX_TRAINS)
+        if not 0.1 <= self.flow_ratio <= 3.0:
+            raise PAError("FLOW_RATIO must be 0.1 to 3")
+        if self.slicer_flow < 0:
+            raise PAError("SLICER_FLOW must be >= 0")
         if self.apply not in (0, 1) or self.restrict not in (0, 1):
             raise PAError("APPLY and RESTRICT must be 0 or 1")
         if not 0 <= self.fail_pa <= 2.0:

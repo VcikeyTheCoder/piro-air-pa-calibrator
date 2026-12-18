@@ -54,6 +54,18 @@ appears in the sidebar. Details: [Installation](https://github.com/VcikeyTheCode
 | Update | `cd ~/piro-air-pa-calibrator && git pull && bash install.sh`, or **Update** on Mainsail's Machine page (run `bash install.sh` once after updates that add files) |
 | Uninstall | `bash install.sh --uninstall` (config and runs are kept) |
 
+### Kalico
+
+`install.sh` finds [Kalico](https://github.com/KalicoCrew/kalico) by itself and installs only the PA calibrator.
+
+- The test runs with `METHOD=klipper`. `push` is switched to it, because Kalico gives extrude-only moves no PA and no smoothing.
+- The test reads the load cell only. The Eddy is off on Kalico for now.
+- During a test the PA model is `linear`. A `tanh` or `recipr` model is put back afterwards. An applied result (`PA_AUTO`) is a linear PA value, so the model stays linear.
+- PIRO-LC and PIRO-TAP are off, because Kalico's own `[load_cell_probe]` homes Z and probes. The **Probe** tab shows Kalico's load cell probe values (Z offset, last probe Z, last tap, force, calibration) and has Home Z, Probe and Accuracy buttons.
+- Comment out the PIRO-LC options in `[load_cell_probe]`, including any in the SAVE_CONFIG block. The installer lists them. Then set Kalico's `z_offset` with `PROBE_CALIBRATE`.
+
+Your PIRO-LC and PIRO-TAP choices are kept, so going back to Klipper and running `bash install.sh` brings them back.
+
 ## Commands
 
 | Command | Description |
@@ -82,8 +94,15 @@ temperature, and set. A recent result of the same filament is reused; no usable 
 OrcaSlicer, Machine start G-code (one line):
 
 ```
-print_start EXTRUDER=[first_layer_temperature] BED=[first_layer_bed_temperature] CHAMBER=[chamber_temperature] PRINT_TEMP={nozzle_temperature[initial_extruder]} PA_ON={if enable_pressure_advance[initial_extruder]}1{else}0{endif} WALL_FLOW={outer_wall_volumetric_speed} FILAMENT="{filament_settings_id[initial_extruder]}" OUTER_ACCEL={outer_wall_acceleration[initial_extruder]}
+print_start EXTRUDER=[first_layer_temperature] BED=[first_layer_bed_temperature] CHAMBER=[chamber_temperature] PRINT_TEMP={nozzle_temperature[initial_extruder]} PA_ON={if enable_pressure_advance[initial_extruder]}1{else}0{endif} WALL_FLOW={outer_wall_volumetric_speed} FILAMENT="{filament_settings_id[initial_extruder]}" OUTER_ACCEL={outer_wall_acceleration[initial_extruder]} FLOW_RATIO={filament_flow_ratio[initial_extruder]} PRINT_FLOW={print_flow_ratio} WALL_RATIO={if set_other_flow_ratios}{outer_wall_flow_ratio}{else}1{endif} VOL_SPEEDS={if enable_volumetric_speeds}1{else}0{endif} WALL_SPEED={outer_wall_speed[0]} LINE_WIDTH={outer_wall_line_width} DEF_WIDTH={line_width} LAYER_H={layer_height} NOZZLE={nozzle_diameter[0]} MAX_FLOW={filament_max_volumetric_speed[initial_extruder]} MAX_EXT_FLOW={filament_max_external_volumetric_speed[initial_extruder]}
 ```
+
+Orca's `outer_wall_volumetric_speed` leaves out the flow ratios, but the real outer wall has them. Everything after
+`OUTER_ACCEL` lets `PA_AUTO_RUN` test at the real flow: the slicer flow × filament, print and outer wall flow
+ratios. When the wall is held at the max (external) volumetric speed, or the line width is a %, the flow is worked
+out the way Orca prints it: speed × line cross-section × ratios, then the cap. The console shows both flows. The
+extra parameters can be left out (old behaviour). If an older Orca says one is unknown, delete that one.
+`variable_use_flow_ratio: 0` turns this off.
 
 PRINT_START, after the bed mesh:
 

@@ -65,6 +65,7 @@ import time
 from dataclasses import asdict
 from .errors import PAError
 from . import analysis
+from . import firmware
 from .settings import SEARCH_MAX_TRAINS, SEARCH_TYPICAL
 
 DEFAULT_AREA = math.pi * 0.875 ** 2      # 1.75 mm filament
@@ -173,6 +174,8 @@ class PATestRunner:
         self.last = None            # answer of the last finished test
         self.values = 0             # PA values measured in this run
         self.max_values = 0
+        self.kalico = firmware.is_kalico(printer)   # see firmware.py
+        self.orig_state = None      # PA model and values before the test
 
     @property
     def toolhead(self):
@@ -311,6 +314,7 @@ class PATestRunner:
     def run(self, gcmd, s):
         if self.state != 'idle':
             raise PAError("Test already running")
+        self._kalico_method(gcmd, s)
         if not s.restrict:              # where the nozzle is now
             pos = self.toolhead.get_position()
             s.test_x = s.park_x = round(pos[0], 3)
@@ -323,7 +327,8 @@ class PATestRunner:
         now = self.reactor.monotonic()
         ext = self.toolhead.get_extruder()
         est = ext.get_status(now)
-        orig_pa = est.get('pressure_advance', 0.)
+        self.orig_state = firmware.pa_state(est)
+        orig_pa = self.orig_state['pa']
         orig_sm = est.get('smooth_time')
         fast_mm, slow_mm = s.leg_mm(area)
         sm = self.window(ext, s)
@@ -375,8 +380,7 @@ class PATestRunner:
                 self._g("G1 X%.2f Y%.2f F6000" % (s.test_x, s.test_y))
             k0 = 0. if klip else PUSH_TINY   # push: smoothing on, PA by hand
             if s.smooth_time:
-                self._g("SET_PRESSURE_ADVANCE ADVANCE=%.6f SMOOTH_TIME=%.4f"
-                        % (k0, sm))
+                self._g(self._pa_cmd("%.6f" % k0, " SMOOTH_TIME=%.4f" % sm))
             self._set_klipper_pa(k0)
             if klip:
                 self._set_limits(s, orig_lim)
@@ -445,6 +449,7 @@ class PATestRunner:
     def auto(self, gcmd, s):
         """Test (or reuse) and set the result as Klipper's PA. Never raises:
         a print start must go on, with FAIL_PA when there is no good value."""
+        self._kalico_method(gcmd, s)     # before the reuse check (pa_method)
         now = self.reactor.monotonic()
         try:
             ext = self.toolhead.get_extruder()
@@ -460,7 +465,7 @@ class PATestRunner:
                 hit = None
         if hit:
             rid, a = hit
-            self._apply(a['applied'])
+            self._apply(a['applied'], gcmd)
             try:
                 self.store.update_auto(rid, {'reused': int(a.get('reused', 0)) + 1,
                                              'last_used': time.time()})
@@ -495,7 +500,7 @@ class PATestRunner:
             reason = ("grade %s" % res['grade']) if res.get('pa') is not None \
                 else "no result"
         value = float(res['pa']) if good else s.fail_pa
-        self._apply(value)
+        self._apply(value, gcmd)
         if rid is not None:
             try:
                 self.store.update_auto(rid, {
@@ -503,6 +508,8 @@ class PATestRunner:
                     'reason': reason, 'time': time.time(),
                     'filament': s.filament, 'target_temp': round(target, 1),
                     'wall_flow': round(s.fast_flow, 3), 'pa_method': s.method,
+                    'flow_ratio': round(s.flow_ratio, 4),
+                    'slicer_flow': round(s.slicer_flow, 3),
                     'mode': s.mode,
                     'smooth': round(sm, 4), 'reused': 0})
             except Exception:
@@ -519,15 +526,42 @@ class PATestRunner:
 
     def fallback(self, gcmd, value, reason):
         """APPLY=1 with settings that cannot run: FAIL_PA, no error."""
-        self._apply(value)
+        self._apply(value, gcmd)
         gcmd.respond_info("PIRO-EDGE: test failed (%s), PA %.4f applied"
                           % (reason, value))
 
-    def _apply(self, value):
+    def _apply(self, value, gcmd=None):
+        before = None
+        if self.kalico:
+            try:
+                before = firmware.pa_state(self.toolhead.get_extruder()
+                                           .get_status(self.reactor.monotonic()))
+            except Exception:
+                before = None
         try:
-            self._g("SET_PRESSURE_ADVANCE ADVANCE=%.5f" % value)
+            self._g(self._pa_cmd("%.5f" % value))
         except Exception:
-            pass
+            return
+        if before and before['model'] != 'linear' and gcmd is not None:
+            gcmd.respond_info(
+                "PIRO-EDGE: Kalico PA model %s set to linear (the result is a "
+                "linear PA value). Back to it: %s"
+                % (before['model'], firmware.restore_cmd(before)))
+
+    def _pa_cmd(self, value, extra=''):
+        """SET_PRESSURE_ADVANCE for a linear PA value (a formatted string).
+        Kalico: MODEL=linear too, so ADVANCE is the whole PA."""
+        return "SET_PRESSURE_ADVANCE %sADVANCE=%s%s" % (
+            'MODEL=linear ' if self.kalico else '', value, extra)
+
+    def _kalico_method(self, gcmd, s):
+        """Kalico: METHOD=push cannot run (no PA and no smoothing on
+        extrude-only moves), the klipper method runs instead."""
+        if self.kalico and s.method == 'push':
+            s.method = 'klipper'
+            gcmd.respond_info("PIRO-EDGE: Kalico: METHOD=klipper (Kalico "
+                              "gives extrude-only moves no PA and no "
+                              "smoothing, so the push method cannot run)")
 
     def _reuse(self, s, target, sm):
         """The last auto run, when recent and made under the same
@@ -693,7 +727,7 @@ class PATestRunner:
                            if len(parts) > 1 else ''))
 
     def _set_klipper_pa(self, value):
-        self._g("SET_PRESSURE_ADVANCE ADVANCE=%.6f" % value)
+        self._g(self._pa_cmd("%.6f" % value))
 
     def _push_accel(self, raised):
         """Klipper's lookahead caps every move, extrude-only ones too, at
@@ -1243,9 +1277,9 @@ class PATestRunner:
             self.col2 = None
         G = [lambda: self.bus.set_mode(None)]    # Eddy back to its idle rate
         M = [lambda: self.bus.unsubscribe(col.on_samples)]   # in memory only
-        G.append(lambda: self._g("SET_PRESSURE_ADVANCE ADVANCE=%.5f%s"
-                                 % (orig_pa, (" SMOOTH_TIME=%.4f" % orig_sm)
-                                    if s.smooth_time and orig_sm else "")))
+        st = dict(self.orig_state or {'model': 'linear'}, pa=orig_pa)
+        G.append(lambda: self._g(firmware.restore_cmd(
+            st, orig_sm if s.smooth_time and orig_sm else None)))
         if orig_lim:
             G.append(lambda: self._restore_limits(orig_lim))
         if getattr(self, 'e_lim', None):

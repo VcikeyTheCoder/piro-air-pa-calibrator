@@ -12,7 +12,7 @@ from .recorder import ManualRecorder
 from .settings import Settings
 from .storage import RunStore
 from .themes import ThemeStore
-from . import cfgfile, fileio
+from . import cfgfile, fileio, firmware
 from .testrun import PATestRunner, extruder_info
 
 
@@ -21,6 +21,10 @@ class PALoadCell:
         self.printer = printer = config.get_printer()
         self.reactor = printer.get_reactor()
         self.defaults = Settings.from_config(config)
+        # Kalico: klipper method only, load cell only (see firmware.py)
+        self.firmware = firmware.name(printer)
+        if self.firmware == 'kalico' and self.defaults.method == 'push':
+            self.defaults.method = 'klipper'
         data_dir = paths.resolve(config.get('data_dir', None), 'pa_auto',
                                  '~/printer_data/pa_loadcell')
         # which sensor(s): load_cell, eddy or both (primary judges the test,
@@ -29,6 +33,12 @@ class PALoadCell:
             'load_cell', 'eddy', 'both')}, 'load_cell')
         primary = config.getchoice('primary', {'load_cell': 'load_cell',
                                                'eddy': 'eddy'}, 'load_cell')
+        if self.firmware == 'kalico' and (sensor, primary) != ('load_cell',
+                                                               'load_cell'):
+            logging.info("pa_loadcell: Kalico: sensor %s / primary %s -> "
+                         "load_cell (Eddy is not used on Kalico yet)",
+                         sensor, primary)
+            sensor = primary = 'load_cell'
         self.bus = SampleBus(printer, config.get('load_cell', 'load_cell'),
                              config.getint('ring_size', 60000, minval=2000),
                              config.getfloat('live_idle', 15., above=1.),
@@ -196,11 +206,13 @@ class PALoadCell:
             'source': '', 'sensor': self.bus.sensor,
             'primary': self.bus.main.kind}
         out['available'] = self.bus.available()
+        out['firmware'] = self.firmware
         return out
 
     def _wh_defaults(self, req):
         out = asdict(self.defaults)
         out['limits'] = self.runner.limits
+        out['firmware'] = self.firmware
         th = self.printer.lookup_object('toolhead', None)
         out['extruder'] = extruder_info(th.get_extruder()) if th else None
         if th:
@@ -408,7 +420,8 @@ class PALoadCell:
                 'sensor': self.bus.sensor,
                 'primary': self.bus.main.kind,
                 'unit': self.bus.unit,
-                'rate': round(self.bus.rate, 1)}
+                'rate': round(self.bus.rate, 1),
+                'firmware': self.firmware}
 
     def _wh_status(self, req):
         out = self._status()

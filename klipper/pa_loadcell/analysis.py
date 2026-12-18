@@ -803,6 +803,14 @@ def piro_area(segments, boot=BOOT, part='both'):
 
 
 RULES = ('fall', 'area', 'edge')
+# warnings shown with the result that do not lower its grade
+NOTE_ONLY = ('Pressure still rising at PA 0',
+             'Speed-up and slow-down areas disagree')
+
+
+def grading(warnings):
+    """The warnings that lower the grade (one level each)."""
+    return [w for w in warnings if not w.startswith(NOTE_ONLY)]
 RULE_NAME = {'fall': 'PIRO-FALL', 'area': 'PIRO-AREA', 'edge': 'PIRO-EDGE'}
 
 
@@ -832,7 +840,7 @@ def run_result(segments, mode='fall', boot=BOOT):
     k, se = ar['k'], ar['se']
     lvl = 0 if se <= max(0.0015, 0.04 * k) else \
         1 if se <= max(0.003, 0.08 * k) else 2
-    lvl = min(2, lvl + len(out['warnings']))
+    lvl = min(2, lvl + len(grading(out['warnings'])))
     out.update(pa=round(k, 4), unc=round(se, 4),
                grade=('good', 'fair', 'poor')[lvl],
                why='%s crosses 0 at %.4f (line through %d PA values)'
@@ -902,7 +910,7 @@ def piro_pick(segments, smooth=None):
                  % (fe['k_ok'], fe['k_bad']))
     lvl = 0 if se <= max(0.0015, 0.04 * k) else \
         1 if se <= max(0.003, 0.08 * k) else 2
-    lvl = min(2, lvl + len(W))
+    lvl = min(2, lvl + len(grading(W)))
     # no smooth time conversion: the value is reported as measured
     out.update(pa=round(k, 4), unc=round(se, 4),
                grade=('good', 'fair', 'poor')[lvl])
