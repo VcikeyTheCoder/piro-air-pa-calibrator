@@ -92,6 +92,17 @@ def test_themes_save_list_delete():
     assert call(p, 'theme_save', theme=dict(t, name='PIRO'))['theme']['id'] == 'piro-custom'
 
 
+
+def test_kalico_firmware_and_klipper_method():
+    p, plug = h.build(kalico=True)
+    d = call(p, 'defaults')
+    assert d['firmware'] == 'kalico' and d['method'] == 'klipper', d
+    assert call(p, 'info')['firmware'] == 'kalico'
+    assert plug.get_status(0)['firmware'] == 'kalico'
+    assert plug.bus.sensor == 'load_cell'
+    p, plug = h.build()
+    assert call(p, 'defaults')['firmware'] == 'klipper'
+
 if __name__ == '__main__':
     for n, fn in list(globals().items()):
         if n.startswith('test_'):

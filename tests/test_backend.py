@@ -139,10 +139,12 @@ class Gcode:
     def run_script_from_command(s, script):
         for line in script.split('\n'):
             s.p.log.append(line)
-            m = re.match(r'SET_PRESSURE_ADVANCE ADVANCE=([-\d.]+)(?: SMOOTH_TIME=([\d.]+))?', line)
+            # Kalico: MODEL=... before ADVANCE, OFFSET / VELOCITY after it
+            m = re.match(r'SET_PRESSURE_ADVANCE (?:MODEL=(\w+) )?ADVANCE=([-\d.]+)'
+                         r'(?: OFFSET=\S+ VELOCITY=\S+)?(?: SMOOTH_TIME=([\d.]+))?', line)
             if m:
-                s.pa = float(m.group(1))
-                if m.group(2): s.sm = float(m.group(2))
+                s.pa = float(m.group(2))
+                if m.group(3): s.sm = float(m.group(3))
             m = re.match(r'SET_VELOCITY_LIMIT ACCEL=([\d.]+)(?: MINIMUM_CRUISE_RATIO=([\d.]+))?', line)
             if m:
                 s.accel = float(m.group(1))
@@ -854,7 +856,16 @@ def test_piro_area_rule():
     for sg in segs:
         sg['piro']['area']['pulses'] = [[r + 300 * (sg['pa'] - 0.062) + 3, d - 300 * (sg['pa'] - 0.062) - 3]
                                         for r, d in sg['piro']['area']['pulses']]
-    assert any('disagree' in w for w in analysis.piro_area(segs)['warnings'])
+    ar = analysis.piro_area(segs)
+    assert any('disagree' in w for w in ar['warnings'])
+    # ... shown, but the grade stays: only a note (also 'still rising at PA 0')
+    res = analysis.run_result(segs, 'area')
+    assert any('disagree' in w for w in res['warnings']) and res['pa'] is not None
+    lvl = 0 if res['unc'] <= max(0.0015, 0.04 * res['pa']) else 1 if res['unc'] <= max(0.003, 0.08 * res['pa']) else 2
+    assert res['grade'] == ('good', 'fair', 'poor')[lvl], res
+    assert analysis.grading(['Pressure still rising at PA 0 (nozzle not full). Use prime_steady',
+                             'Speed-up and slow-down areas disagree. Check pulse settings',
+                             'Area line not straight (R² 0.90)']) == ['Area line not straight (R² 0.90)']
 
 def test_area_leaves_out_aiming_values():
     """At high flow the balance bends far from the answer: the result uses
@@ -1185,6 +1196,71 @@ def test_predict_from_one_dip():
     pts = analysis.pool(_pts([(0.0, 0.02), (0.08, -0.15), (0.1, -0.35)]))
     assert abs(analysis.predict(pts) - 0.065) < 1e-9      # slope from two dips
     assert analysis.predict(analysis.pool(_pts([(0.0, 0.0), (0.1, 0.01)]))) is None
+
+
+class KalicoExtruder(Extruder):
+    """Kalico's extruder status with a tanh PA model"""
+    def get_status(s, now):
+        return {'temperature': s.p.temp, 'target': s.p.temp,
+                'pressure_advance_model': 'tanh', 'linear_advance': 0.03,
+                'nonlinear_offset': 0.2, 'linearization_velocity': 1.0,
+                'smooth_time': 0.04}
+
+def make_kalico(**kw):
+    p, bus, store, r = make(**kw)
+    p.objs['danger_options'] = object()          # only Kalico has it
+    p.objs['toolhead'].ext = KalicoExtruder(p)
+    return p, bus, store, PATestRunner(p, bus, store, r.limits)
+
+def test_kalico_pa_state_and_restore():
+    from pa_loadcell import firmware
+    assert firmware.pa_state({'pressure_advance': 0.04}) == {'model': 'linear', 'pa': 0.04}
+    st = firmware.pa_state({'pressure_advance_model': 'tanh', 'linear_advance': 0.03,
+                            'nonlinear_offset': 0.2, 'linearization_velocity': 1.0})
+    assert st == {'model': 'tanh', 'pa': 0.03, 'offset': 0.2, 'velocity': 1.0}, st
+    assert firmware.restore_cmd(st, 0.04) == ('SET_PRESSURE_ADVANCE MODEL=tanh ADVANCE=0.030000 '
+                                              'OFFSET=0.200000 VELOCITY=1.000000 SMOOTH_TIME=0.0400')
+    assert firmware.restore_cmd({'model': 'linear', 'pa': 0.05}) == 'SET_PRESSURE_ADVANCE ADVANCE=0.05000'
+    p, bus, store, r = make()
+    assert not r.kalico and not firmware.is_kalico(p)
+
+def test_kalico_push_runs_as_klipper_linear_then_model_back():
+    """Kalico: METHOD=push runs as klipper, every PA value with
+    MODEL=linear, the tanh model put back at the end"""
+    p, bus, store, r = make_kalico(tau=0.045)
+    assert r.kalico
+    p.windows.sort()
+    g = Gcmd()
+    rid = r.run(g, S(method='push', mode='edge'))
+    m = store.get_run(rid)
+    assert m['status'] == 'complete' and m['pa_method'] == 'klipper', m['status']
+    assert any('METHOD=klipper' in o and 'Kalico' in o for o in g.out), g.out
+    res = m['analysis']['result']
+    assert res['pa'] is not None and abs(res['pa'] - 0.045) < 0.004, res
+    pas = [l for l in p.log if l.startswith('SET_PRESSURE_ADVANCE')]
+    assert all(l.startswith('SET_PRESSURE_ADVANCE MODEL=linear ADVANCE=') for l in pas[:-1]), pas
+    assert pas[-1] == ('SET_PRESSURE_ADVANCE MODEL=tanh ADVANCE=0.030000 '
+                       'OFFSET=0.200000 VELOCITY=1.000000'), pas[-1]
+
+def test_kalico_auto_applies_linear():
+    p, bus, store, r = make_kalico(tau=0.045, z=5.0)
+    g = Gcmd()
+    v = r.auto(g, S(apply=1, restrict=0, reuse_hours=1, filament='PLA', fast_flow=14,
+                    method='push'))
+    assert abs(v - 0.049) < 0.006, (v, g.out)
+    pas = [l for l in p.log if l.startswith('SET_PRESSURE_ADVANCE')]
+    assert pas[-1] == 'SET_PRESSURE_ADVANCE MODEL=linear ADVANCE=%.5f' % v, pas[-2:]
+    assert any('tanh set to linear' in o and 'MODEL=tanh' in o for o in g.out), g.out
+    assert store.last_auto()[1]['auto']['pa_method'] == 'klipper'
+
+def test_auto_stores_flow_ratio():
+    p, bus, store, r = make(tau=0.045, z=5.0)
+    r.auto(Gcmd(), S(apply=1, restrict=0, filament='PLA', fast_flow=14.3, flow_ratio=0.95, slicer_flow=15.08))
+    a = store.last_auto()[1]['auto']
+    assert a['wall_flow'] == 14.3 and a['flow_ratio'] == 0.95 and a['slicer_flow'] == 15.08, a
+    for bad in (dict(flow_ratio=0), dict(slicer_flow=-1)):
+        try: S(**bad); assert False, bad
+        except PAError: pass
 
 if __name__ == '__main__':
     import time

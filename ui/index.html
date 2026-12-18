@@ -511,6 +511,24 @@ html[data-theme=cat] #tabs .lbl{display:none}}
    <div class="small dim" id="lcPlotNote" style="margin-top:6px"></div>
   </div>
  </div>
+<div id="kalPart" hidden>
+  <div class="row"><b>Load cell probe (Kalico)</b><span class="chip" id="kalState"><i></i><span>-</span></span><span class="dim small" id="kalNote"></span></div>
+  <div class="card lcgrid" style="padding:12px;margin-top:10px">
+   <div><span class="dim small">Z offset</span><b class="num" id="kalZoff">-</b></div>
+   <div><span class="dim small">Last probe Z</span><b class="num" id="kalLastZ">-</b></div>
+   <div><span class="dim small">Last tap</span><b class="num" id="kalTap">-</b></div>
+   <div><span class="dim small">Force now</span><b class="num" id="kalForce">-</b></div>
+   <div><span class="dim small">Calibration</span><b class="num" id="kalCal">-</b></div>
+   <div><span class="dim small">Tare force</span><b class="num" id="kalTare">-</b></div>
+  </div>
+  <div class="card" style="padding:12px;margin-top:10px">
+   <div class="row"><b>Kalico commands</b><span class="sp"></span>
+    <button id="kalHome" class="quiet" title="G28 Z">Home Z</button>
+    <button id="kalProbe" class="quiet" title="PROBE">Probe</button>
+    <button id="kalAcc" title="PROBE_ACCURACY at the current XY">Accuracy</button><label class="small"><input id="kalAccN" type="number" value="10" min="2" max="100" style="width:56px"> taps</label></div>
+   <div class="small dim" style="margin-top:8px">PIRO-LC is off on Kalico: Kalico's own load cell probe homes Z and taps. Set its Z offset with PROBE_CALIBRATE. Results are in the console.</div>
+  </div>
+ </div>
  <div id="tapPart">
  <div class="row"><b>PIRO-TAP probe</b><span class="chip" id="pState"><i></i><span>-</span></span><span class="dim small num" id="pInfo"></span><span class="sp"></span><button id="pNewest" class="quiet" title="Follow the newest tap">Newest</button></div>
  <div class="card" style="padding:12px;margin-top:10px">
@@ -1014,7 +1032,7 @@ function fieldHTML([k,l,u,st,hint,col],v){const ctl=Array.isArray(st)?`<select n
   :`<input name="${k}" ${st==='text'?'type="text"':`type="number" step="${st}" inputmode="decimal"`} value="${esc(v)}">`;
  return`<label class="f" title="${esc(hint)}"><span class="lb">${col?`<i class="d ${col}"></i>`:''}${l}</span><div class="inp" data-k="${k}">${ctl}${u?`<em>${u}</em>`:''}</div>${hint?`<span class="hint">${esc(hint)}</span>`:''}</label>`}
 const ADVKEYS=ADV.flatMap(g=>g[2].map(f=>f[0])),POSKEYS=['test_x','test_y','park_x','park_y'];
-async function loadDefaults(){try{const d=await api('defaults');DEF=d;const saved=store.get(FKEY,{}),val=k=>saved[k]??d[k]??'';
+async function loadDefaults(){try{const d=await api('defaults');DEF=d;kalicoMethod(d.firmware==='kalico');const saved=store.get(FKEY,{}),val=k=>saved[k]??d[k]??'';
   $('#form').innerHTML=`<div class="card main">${MAINF.map(f=>fieldHTML(f,val(f[0]))).join('')}
    <div class="small dim" id="advLine"></div></div>`;
   $$('#form input,#form select').forEach(i=>i.addEventListener('input',()=>{store.set(FKEY,mainVals());summary()}));
@@ -1022,6 +1040,8 @@ async function loadDefaults(){try{const d=await api('defaults');DEF=d;const save
   const L=d.limits||{};if(L.required_z!=null){const fx=$('#fixed');fx.hidden=false;
    fx.innerHTML=`Requires: extruder &ge; <b>${fmt(L.min_temp,0)} &deg;C</b>, all axes homed, <b>Z ${fmt(L.required_z,1)} mm</b>. Your pressure advance is put back after the test.`}}
  catch(e){$('#form').innerHTML='<div class="card empty">Defaults unavailable: '+esc(e.message)+'</div>'}}
+/* Kalico has no PA on extrude-only moves: only the klipper method runs there */
+function kalicoMethod(on){for(const g of ADV)for(const f of g[2])if(f[0]==='method'&&on){f[3]=[['klipper','Klipper: Kalico PA, XY line']];f[4]='Kalico: push is off (no PA on extrude-only moves)'}}
 const numv=i=>i.type==='number'?parseFloat(i.value):i.value;
 const mainVals=()=>Object.fromEntries($$('#form input,#form select').map(i=>[i.name,numv(i)]));
 /* everything a test needs: the two main fields + the saved defaults */
@@ -1622,12 +1642,14 @@ const papi=(n,p,ms)=>rpc.call('printer.piro_tap.'+n,p,ms);
 const lapi=(n,p,ms)=>rpc.call('printer.piro_lc.'+n,p,ms);
 const pchart=new Chart($('#pc'),$('#pcTip'));const PT={list:[],sel:null,det:null,follow:true,busy:false};
 /* which parts are installed and configured: PA calibrator, PIRO-TAP, PIRO-LC */
-let HAS_PA=true,HAS_TAP=false,HAS_LC=false;
+let HAS_PA=true,HAS_TAP=false,HAS_LC=false,HAS_KAL=false,KALICO=false;
 async function probeCheck(){let objs=null;try{objs=(await rpc.call('printer.objects.list',{},5000)).objects||[]}catch{}
  const tap=objs?objs.includes('piro_tap'):await papi('taps',{limit:1},5000).then(()=>true,()=>false);
  const lc=objs?objs.includes('piro_lc'):await lapi('status',{},5000).then(()=>true,()=>false);
- HAS_TAP=tap;HAS_LC=lc;HAS_PA=objs?objs.includes('pa_loadcell'):true;$('#tabProbe').hidden=!(tap||lc);
- $('#lcPart').hidden=!lc;$('#tapPart').hidden=!tap;$$('.tapOnly').forEach(e=>e.hidden=!tap);
+ /* Kalico (always has danger_options): no PIRO-LC / PIRO-TAP, its own [load_cell_probe] values instead */
+ KALICO=!!objs&&objs.includes('danger_options');const kal=KALICO&&!lc&&objs.includes('load_cell_probe');
+ HAS_TAP=tap;HAS_LC=lc;HAS_KAL=kal;HAS_PA=objs?objs.includes('pa_loadcell'):true;$('#tabProbe').hidden=!(tap||lc||kal);
+ $('#lcPart').hidden=!lc;$('#kalPart').hidden=!kal;$('#tapPart').hidden=!tap;$$('.tapOnly').forEach(e=>e.hidden=!tap);$('#thCard').hidden=!(tap||lc);
  const po=!HAS_PA&&(tap||lc);document.body.classList.toggle('probe-only',po);
  if(po){const nm=tap?['PIRO-TAP','Eddy nozzle probe']:['PIRO-LC','Load cell probe'];$('#brand').innerHTML=nm[0]+'<span>'+nm[1]+'</span>';document.title=nm[0]}
  if(po&&TAB!=='probe')setTab('probe');else if(TAB==='probe')setTab('probe')}
@@ -1682,7 +1704,30 @@ function drawThermal(){const cv=$('#thc'),w=cv.clientWidth,h=cv.clientHeight;if(
  c.fillStyle=css('--trace');for(let i=0;i<P.length;i++){c.beginPath();c.arc(X(xs[i]),Y(ys[i]),4.5,0,7);c.fill();
   const sd=P[i][2]*1000;if(sd>0){c.strokeStyle=css('--trace');c.lineWidth=1.5;c.beginPath();c.moveTo(X(xs[i]),Y(ys[i]-sd));c.lineTo(X(xs[i]),Y(ys[i]+sd));c.stroke()}}
  c.textAlign='left';c.textBaseline='top';c.fillStyle=css('--trace');c.fillText('● measured',L+8,T+4);c.fillStyle=css('--amber');c.fillText('- - predicted (line)',L+90,T+4)}
-setInterval(()=>{if(TAB==='probe'&&rpc.up&&!document.hidden){if(HAS_TAP)loadTaps();if(HAS_LC)loadLC()}},1500);
+setInterval(()=>{if(TAB==='probe'&&rpc.up&&!document.hidden){if(HAS_TAP)loadTaps();if(HAS_LC)loadLC();if(HAS_KAL)loadKal()}},1500);
+
+/* ---- Kalico: its own [load_cell_probe] (PIRO-LC is off there) ---- */
+const KAL={zoff:undefined,busy:false};
+async function loadKal(){if(KAL.busy)return;KAL.busy=true;try{
+  if(KAL.zoff===undefined){try{const c=await rpc.call('printer.objects.query',{objects:{configfile:['settings']}},6000);
+   const z=((c.status.configfile.settings||{}).load_cell_probe||{}).z_offset;KAL.zoff=z==null?null:+z}catch{KAL.zoff=null}}
+  const q=await rpc.call('printer.objects.query',{objects:{load_cell_probe:null,probe:null}},4000);renderKal(q.status.load_cell_probe||{},q.status.probe||{})}
+ catch(e){$('#kalNote').textContent=e.message}finally{KAL.busy=false}}
+function renderKal(s,pr){const st=$('#kalState');let cls='ok',txt='Ready';
+ if(!s.is_calibrated){cls='bad';txt='Not calibrated'}else if(s.force_g==null){cls='warn';txt='Not tared'}
+ st.className='chip '+cls;st.lastElementChild.textContent=txt;$('#kalNote').textContent='';
+ const mm=v=>v==null||!isFinite(v)?'-':(+v).toFixed(4)+' mm';
+ $('#kalZoff').textContent=mm(KAL.zoff);
+ $('#kalLastZ').textContent=mm(pr.last_z_result);
+ $('#kalTap').textContent=s.last_trigger_time?(s.is_last_tap_valid===false?'rejected':'good'):'-';
+ $('#kalTap').className='num'+(s.is_last_tap_valid===false?' bad':'');
+ $('#kalForce').textContent=s.force_g==null?'-':fmt(s.force_g,1)+' g';
+ $('#kalCal').textContent=s.is_calibrated?(s.counts_per_gram?fmt(s.counts_per_gram,1)+' counts/g':'yes'):'no';
+ $('#kalTare').textContent=s.tare_force==null?'-':fmt(s.tare_force,1)+' g'}
+$('#kalHome').onclick=()=>gcode('G28 Z').then(()=>{toast('Z homed');loadKal()},e=>toast(e.message));
+$('#kalProbe').onclick=()=>gcode('PROBE').then(()=>{toast('Probed');loadKal()},e=>toast(e.message));
+$('#kalAcc').onclick=()=>{const n=Math.max(2,Math.min(100,+$('#kalAccN').value||10));toast('PROBE_ACCURACY started');
+ gcode('PROBE_ACCURACY SAMPLES='+n).then(()=>{toast('Done: see the console');loadKal()},e=>toast(e.message))};
 
 /* ---- PIRO-LC: load cell homing, paper test, recorded tests ---- */
 const LC={st:null,ser:[],nSess:-1,plot:'drift',busy:false};

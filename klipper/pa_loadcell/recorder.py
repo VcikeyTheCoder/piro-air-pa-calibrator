@@ -1,6 +1,7 @@
 """Manual recording: independent of the PA test, start/stop any time."""
 import logging
 from .errors import PAError
+from . import firmware
 
 
 class ManualRecorder:
@@ -17,7 +18,7 @@ class ManualRecorder:
         th = self.printer.lookup_object('toolhead')
         now = self.printer.get_reactor().monotonic()
         st = th.get_extruder().get_status(now)
-        return st.get('pressure_advance', 0.), st.get('temperature', 0.)
+        return firmware.pa_state(st)['pa'], st.get('temperature', 0.)
 
     def start(self, label=''):
         if self.active:

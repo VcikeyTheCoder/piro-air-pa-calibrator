@@ -126,8 +126,10 @@ class Gcmd:
     def get_int(s, k, d=None, **kw): return int(s.params[k]) if k in s.params else d
 
 
-def build(data=None):
+def build(data=None, kalico=False):
     p = Printer()
+    if kalico:
+        p.objs['danger_options'] = object()    # only Kalico has it
     data = data or tempfile.mkdtemp()
     cfgdir = tempfile.mkdtemp()
     import shutil
@@ -284,7 +286,8 @@ def demo_lc():
 
 def main(seed=True, host='127.0.0.1', ws_port=8765, http_port=8080):
     import websockets
-    p, plug = build()
+    kal = bool(os.environ.get('KALICO'))     # KALICO=1: Kalico, its own load cell probe
+    p, plug = build(kalico=kal)
     if seed:
         seed_history(p, plug)
     eps = p.objs['webhooks'].eps
@@ -334,9 +337,19 @@ def main(seed=True, host='127.0.0.1', ws_port=8765, http_port=8080):
             return 'ok'
         if method == 'printer.objects.list':
             objs = [] if os.environ.get('PROBE_ONLY') else ['pa_loadcell']
+            if kal:
+                return {'objects': objs + ['danger_options', 'load_cell_probe', 'probe']}
             return {'objects': objs + (['piro_tap'] if taps and not lc_status else [])
                     + (['piro_lc'] if lc_status else [])}
         if method == 'printer.objects.query':
+            q = params.get('objects', {})
+            if kal and 'configfile' in q:
+                return {'status': {'configfile': {'settings': {'load_cell_probe': {'z_offset': -0.112}}}}}
+            if kal and 'load_cell_probe' in q:
+                return {'status': {'load_cell_probe': {
+                    'force_g': 3.4, 'is_calibrated': True, 'counts_per_gram': 95.8,
+                    'tare_force': 0.0, 'last_trigger_time': 1234.5, 'is_last_tap_valid': True},
+                    'probe': {'name': 'load_cell_probe', 'last_z_result': -0.0081}}}
             return {'status': {'toolhead': {'position': [165, 165, 0.214, 0]}}}
         if method.startswith('printer.piro_lc.') and lc_status:
             n = method.split('.')[-1]

@@ -10,6 +10,10 @@
 #   ./install.sh --lc         also PIRO-LC (Klipper [load_cell_probe] homing);
 #                             --no-lc removes it. Combine: --pa --lc
 #   ./install.sh --uninstall  remove everything
+# Kalico (github.com/KalicoCrew/kalico) is found by itself: there only the PA
+# calibrator is installed (load cell, klipper method). PIRO-LC and PIRO-TAP
+# stay off (Kalico's own [load_cell_probe] homes and probes), and the Eddy is
+# not used yet. Your saved choices are kept for when you go back to Klipper.
 # Plugin files (runs, taps, state, backups) live in ~/printer_data/prio_edge,
 # not in the config folder.
 # The Klipper module and the web page are installed as symlinks into this
@@ -209,22 +213,46 @@ case "$MODE" in pa|probe|both) ;; *) die "Bad install mode '$MODE' in $MODE_FILE
 WANT_PA=0; WANT_PROBE=0
 [ "$MODE" != probe ] && WANT_PA=1
 [ "$MODE" != pa ] && WANT_PROBE=1
+KALICO=0
+[ -f "$EXTRAS/danger_options.py" ] && KALICO=1     # only Kalico has it
 # PIRO-LC (load cell homing): asked once when a [load_cell_probe] exists
 if [ -z "$LC" ] && [ -f "$LC_FILE" ]; then LC="$(cat "$LC_FILE")"; fi
-if [ -z "$LC" ]; then
+if [ -z "$LC" ] && [ "$KALICO" = 0 ]; then
   LC=0
   if active_section load_cell_probe && [ -t 0 ]; then
     read -r -p "Also install PIRO-LC load cell Z homing for [load_cell_probe]? [y/N] " C
     case "$C" in y|Y|yes) LC=1 ;; esac
   fi
 fi
-say "Install: $( [ $WANT_PA = 1 ] && echo -n 'PA calibrator ' )$( [ $WANT_PROBE = 1 ] && echo -n 'PIRO-TAP probe ' )$( [ $LC = 1 ] && echo -n 'PIRO-LC homing' )"
+LC_ON="${LC:-0}"     # what is installed now (LC: your choice, kept for Klipper)
+if [ "$KALICO" = 1 ]; then
+  [ "$WANT_PA" = 1 ] || die "Kalico found: PIRO-TAP does not run on Kalico yet. Install the PA calibrator: ./install.sh --pa"
+  warn "Kalico found: PA calibrator only (load cell, klipper method)."
+  warn "PIRO-LC and PIRO-TAP are off: Kalico's own [load_cell_probe] does Z homing and probing. Eddy is off for now."
+  WANT_PROBE=0; LC_ON=0
+  if active_section pa_eddy; then
+    die "[pa_eddy] is active in your config: the Eddy is not used on Kalico yet. Comment it out first"
+  fi
+  # PIRO-LC options in [load_cell_probe] (also in the SAVE_CONFIG block):
+  # nothing reads them on Kalico, so Kalico stops with "Option ... is not valid"
+  LEFT="$(grep -rhoE '^(#\*# )?(homing_first_speed|homing_second_speed|homing_first_samples|homing_second_samples|homing_samples_tolerance|homing_samples_retries|paper_offset|paper_thickness|nozzle_growth|max_paper_offset|max_growth_offset)[[:space:]]*[:=]' \
+          "$CONFIG_DIR" --include='*.cfg' 2>/dev/null | sed -E 's/^#\*# //; s/[[:space:]]*[:=]$//' | sort -u | tr '\n' ' ' || true)"
+  if [ -n "$LEFT" ]; then
+    warn "PIRO-LC options in your config that Kalico does not know: $LEFT"
+    warn "Comment them out in [load_cell_probe] (and in the #*# SAVE_CONFIG block), or Kalico will not start."
+    warn "Your PIRO-LC paper offset does not carry over: set Kalico's z_offset with PROBE_CALIBRATE."
+  fi
+fi
+say "Install: $( [ $WANT_PA = 1 ] && echo -n 'PA calibrator ' )$( [ $WANT_PROBE = 1 ] && echo -n 'PIRO-TAP probe ' )$( [ $LC_ON = 1 ] && echo -n 'PIRO-LC homing' )"
 
 say "Moving plugin files out of the config folder ($DATA_ROOT)"
 migrate_files
 
 # a part that is still configured cannot be removed (Klipper would not start)
 if [ "$WANT_PROBE" = 0 ] && section_loaded piro_tap piro_tap.cfg; then
+  if [ "$KALICO" = 1 ]; then
+    die "[piro_tap] is active in your config: PIRO-TAP does not run on Kalico yet. Comment it out (and restore your Z endstop) first"
+  fi
   die "[piro_tap] is active in your config: comment it out first, or install with --probe / --both"
 fi
 if [ "$WANT_PA" = 0 ] && { active_section pa_loadcell && ! grep -qx '\[include pa_loadcell.cfg\]' "$CONFIG_DIR/printer.cfg"; } ; then
@@ -235,12 +263,17 @@ if [ "$WANT_PA" = 0 ] && active_section pa_eddy; then
 fi
 
 say "Linking Klipper modules"
-link shared/piro_eddy.py piro_eddy.py        # the Eddy hub, used by both parts
-if [ "$WANT_PA" = 1 ]; then
+if [ "$KALICO" = 1 ]; then
+  rm -rf "$EXTRAS/piro_eddy.py" "$EXTRAS/pa_eddy.py"   # no Eddy on Kalico yet
   link klipper/pa_loadcell pa_loadcell
-  link klipper/pa_eddy.py pa_eddy.py           # [pa_eddy]: Eddy as PA sensor only
 else
-  rm -rf "$EXTRAS/pa_loadcell" "$EXTRAS/pa_eddy.py"
+  link shared/piro_eddy.py piro_eddy.py        # the Eddy hub, used by both parts
+  if [ "$WANT_PA" = 1 ]; then
+    link klipper/pa_loadcell pa_loadcell
+    link klipper/pa_eddy.py pa_eddy.py           # [pa_eddy]: Eddy as PA sensor only
+  else
+    rm -rf "$EXTRAS/pa_loadcell" "$EXTRAS/pa_eddy.py"
+  fi
 fi
 if [ "$WANT_PROBE" = 1 ]; then
   link piro_tap/klipper/piro_tap piro_tap
@@ -250,18 +283,21 @@ if [ "$WANT_PROBE" = 1 ]; then
 else
   rm -rf "$EXTRAS/piro_tap"
 fi
-if [ "$LC" = 1 ]; then
+if [ "$LC_ON" = 1 ]; then
   link loadcell/klipper/piro_lc piro_lc
 else
   if active_section piro_lc && ! grep -qx '\[include piro_lc.cfg\]' "$CONFIG_DIR/printer.cfg"; then
+    if [ "$KALICO" = 1 ]; then
+      die "[piro_lc] is active in your config outside piro_lc.cfg: PIRO-LC is off on Kalico (Kalico's own [load_cell_probe] homes Z). Remove it first"
+    fi
     die "[piro_lc] is active in your config outside piro_lc.cfg: remove it first, or install with --lc"
   fi
   rm -rf "$EXTRAS/piro_lc"
 fi
 echo "$MODE" > "$MODE_FILE"
-echo "$LC" > "$LC_FILE"
+[ -n "$LC" ] && echo "$LC" > "$LC_FILE"
 
-if [ "$LC" = 1 ]; then
+if [ "$LC_ON" = 1 ]; then
   say "Installing PIRO-LC config"
   if [ -f "$CONFIG_DIR/piro_lc.cfg" ]; then echo "    kept your piro_lc.cfg (latest: $REPO/loadcell/piro_lc.cfg)"
   else cp "$REPO/loadcell/piro_lc.cfg" "$CONFIG_DIR/piro_lc.cfg"; echo "    $CONFIG_DIR/piro_lc.cfg"; fi
@@ -441,11 +477,21 @@ if [ "$WANT_PROBE" = 1 ]; then cat <<MSG
   2. FIRMWARE_RESTART, then  PIRO_TAP_CALIBRATE MODE=THRESHOLD  and  SAVE_CONFIG
 MSG
 fi
-if [ "$LC" = 1 ]; then cat <<MSG
+if [ "$LC_ON" = 1 ]; then cat <<MSG
   PIRO-LC load cell homing:
   1. Read $CONFIG_DIR/piro_lc.cfg: [stepper_z] endstop_pin: probe:z_virtual_endstop,
      homing_retract_dist: 2, [load_cell_probe] z_offset: 0
   2. FIRMWARE_RESTART, then  PIRO_LC_CALIBRATE  (paper test) and  SAVE_CONFIG
+MSG
+fi
+if [ "$KALICO" = 1 ]; then cat <<MSG
+  Kalico:
+  - the PA test runs with METHOD=klipper (push is switched to it) and the
+    load cell only. Your PA model (tanh / recipr) is put back after a test;
+    an applied result (PA_AUTO) is linear
+  - PIRO-LC is off: Kalico's [load_cell_probe] homes Z. Set its z_offset
+    with PROBE_CALIBRATE (the PIRO-LC paper offset does not carry over)
+  - the Probe tab of the page shows Kalico's load cell probe values
 MSG
 fi
 echo "  Files: $DATA_ROOT (backups of changed config files in $BACKUP_DIR)"
