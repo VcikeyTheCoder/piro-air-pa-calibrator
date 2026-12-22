@@ -7,7 +7,6 @@ from pa_loadcell.recorder import ManualRecorder
 from pa_loadcell.settings import Settings
 from pa_loadcell.storage import RunStore, decimate
 from pa_loadcell.testrun import PATestRunner
-from pa_loadcell.settings import SEARCH_MAX_TRAINS
 from pa_loadcell.errors import PAError
 
 
@@ -469,11 +468,11 @@ def _synth_b2b(tau, ring=0.0, loops=6, fast=0.6, slow=1.0, rate=320.0):
 # ---------------------------------------------------------------------
 # PIRO-EDGE
 def test_full_search_finds_pa():
-    """Defaults: push method, MODE=fall. With Klipper's smoothing the zero
+    """Push method, MODE=fall. With Klipper's smoothing the zero
     fall-area PA sits a little above the melt lag (0.045 here)"""
     p, bus, store, r = make(tau=0.045)
     g = Gcmd()
-    rid = r.run(g, S())
+    rid = r.run(g, S(mode='fall'))
     m = store.get_run(rid)
     assert m['status'] == 'complete', m.get('error')
     res = m['analysis']['result']
@@ -568,7 +567,7 @@ def test_auto_apply_and_reuse():
     moves), set the result, reuse it for the next print"""
     p, bus, store, r = make(tau=0.045, z=5.0)
     g = Gcmd()
-    s = S(apply=1, restrict=0, reuse_hours=1, filament='Fibreel red', fast_flow=14)
+    s = S(mode='fall', apply=1, restrict=0, reuse_hours=1, filament='Fibreel red', fast_flow=14)
     v = r.auto(g, s)
     assert abs(v - 0.049) < 0.004, (v, g.out)
     assert not [l for l in p.log if re.match(r'G1 [XY]', l)], 'no XY moves'
@@ -583,7 +582,7 @@ def test_auto_apply_and_reuse():
     # same conditions: reused, no new run
     n_runs, n_log = len(store.list_runs()), len(p.log)
     g2 = Gcmd()
-    assert r.auto(g2, S(apply=1, restrict=0, reuse_hours=1,
+    assert r.auto(g2, S(mode='fall', apply=1, restrict=0, reuse_hours=1,
                         filament=' fibreel  RED', fast_flow=14.3)) == a['applied']
     assert len(store.list_runs()) == n_runs and 'reused from Run %d' % rid in g2.out[-1]
     assert p.log[n_log:] == ['SET_PRESSURE_ADVANCE ADVANCE=%.5f' % a['applied']]
@@ -595,10 +594,10 @@ def test_auto_apply_and_reuse():
         d = dict(apply=1, restrict=0, reuse_hours=1, filament='Fibreel red', fast_flow=14)
         d.update(kw)
         assert r._reuse(S(**d), tgt, sm) is None, kw
-    assert r._reuse(S(apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), 214.0, sm) is None
-    assert r._reuse(S(apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), 211.0, sm)
+    assert r._reuse(S(mode='fall', apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), 214.0, sm) is None
+    assert r._reuse(S(mode='fall', apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), 211.0, sm)
     store.update_auto(rid, {'time': a['time'] - 2 * 3600})
-    assert r._reuse(S(apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), tgt, sm) is None
+    assert r._reuse(S(mode='fall', apply=1, reuse_hours=1, filament='Fibreel red', fast_flow=14), tgt, sm) is None
 
 def test_auto_fallback_never_raises():
     # cannot start (too cold): FAIL_PA, no run, no error
@@ -732,8 +731,12 @@ def test_push_equals_klipper_pa():
         a = _fixed_values('push', pas, **kw)
         b = _fixed_values('klipper', pas, straight=True, **kw)
         assert abs(a['area']['k'] - b['area']['k']) < 0.0002, (kw, a['area']['k'], b['area']['k'])
-        assert abs(a['edge_result']['pa'] - b['edge_result']['pa']) < 0.0006, kw
-        assert abs(a['edge_result']['pa'] - 0.045) < 0.001, kw   # edge: the lag
+        # PIRO-EDGE balanced: the noise-free test printer's dip bends sharply
+        # at the lag, which makes the dip line sensitive at a very low accel
+        # with a long smooth time (0.002 apart there, within 0.0006 elsewhere)
+        tol = 0.0025 if kw.get('test_accel') == 800 else 0.0006
+        assert abs(a['edge_result']['pa'] - b['edge_result']['pa']) < tol, kw
+        assert abs(a['edge_result']['pa'] - 0.045) < 0.002, kw   # edge: the lag
         seen.append(a['area']['k'])
     assert max(seen) - min(seen) > 0.002          # area moves with smoothing
 
@@ -892,18 +895,18 @@ def test_empty_nozzle_prime_steady():
     """Run 64: a nearly empty nozzle. Area mode measures PA 0 once and warns
     when its pressure is still rising; PRIME_STEADY fills the nozzle first."""
     p, bus, store, r = make(tau=0.045, fill=110.)
-    m = store.get_run(r.run(Gcmd(), S(cycles=6, max_filament=1000)))
+    m = store.get_run(r.run(Gcmd(), S(cycles=6, max_filament=1000, mode='fall')))
     st = [x['stage'] for x in m['search']['steps']]
     assert st.count('reference') == 1, st                     # area: PA 0 once
     assert any('Pressure still rising at PA 0' in w
                for w in m['analysis']['result']['warnings']), m['analysis']['result']['warnings']
     assert 'prime' not in m                                   # prime_steady 0 here
-    p, bus, store, r = make(tau=0.045, fill=110.)             # edge keeps its repeats
+    p, bus, store, r = make(tau=0.045, fill=110.)             # edge: PA 0 once too
     m = store.get_run(r.run(Gcmd(), S(cycles=6, max_filament=1000, mode='edge')))
-    assert [x['stage'] for x in m['search']['steps']].count('reference') >= 2
+    assert [x['stage'] for x in m['search']['steps']].count('reference') == 1
     p, bus, store, r = make(tau=0.045, fill=70.)
     g = Gcmd()
-    m = store.get_run(r.run(g, S(cycles=6, max_filament=1000, prime_steady=1)))
+    m = store.get_run(r.run(g, S(cycles=6, max_filament=1000, prime_steady=1, mode='fall')))
     st = [x['stage'] for x in m['search']['steps']]
     assert st.count('reference') == 1, st
     pr = m['prime']
@@ -930,7 +933,7 @@ def test_area_placement_and_single_reference():
     closer than 0.003 to each other; PA 0 measured once in area mode"""
     from pa_loadcell.testrun import AREA_GAP
     p, bus, store, r = make(tau=0.045)
-    m = store.get_run(r.run(Gcmd(), S(cycles=4)))
+    m = store.get_run(r.run(Gcmd(), S(cycles=4, mode='fall')))
     pas = sorted(x['pa'] for x in m['segments'])
     st = [x['stage'] for x in m['search']['steps']]
     assert st.count('reference') == 1 and len(pas) <= 7, st
@@ -973,7 +976,7 @@ def test_area_tolerance_fix_a():
 
 def test_area_search_stops_at_max_values():
     p, bus, store, r = make(tau=0.045)
-    m = store.get_run(r.run(Gcmd(), S(max_values=4)))
+    m = store.get_run(r.run(Gcmd(), S(max_values=4, mode='fall')))
     assert len(m['segments']) == 4, [x['pa'] for x in m['segments']]
     res = m['analysis']['result']
     assert res['pa'] is not None and res['warnings'], res      # not 2 per side
@@ -985,7 +988,7 @@ def test_area_search_stops_at_max_values():
 def test_area_upper_limit_fails():
     # a very slow melt: still lagging at PA_LIMIT
     p, bus, store, r = make(tau=0.3)
-    try: r.run(Gcmd(), S(prime_length=0, pa_limit=0.14)); assert False
+    try: r.run(Gcmd(), S(prime_length=0, pa_limit=0.14, mode='fall')); assert False
     except PAError as e: assert 'Area below 0 up to PA 0.140' in str(e), e
     assert [x['pa'] for x in store.get_run(1)['segments']] == [0.0, 0.1, 0.12, 0.14]
 
@@ -1005,7 +1008,7 @@ def test_mode_setting_and_reanalyse():
     json.dump(meta, open(os.path.join(store.root, 'run_%04d' % rid, 'meta.json'), 'w'))
     assert store.reanalyze(rid)['analysis']['result']['method'] == 'PIRO-EDGE'
     d = Settings()
-    assert (d.mode, d.method, d.max_values, d.area_window) == ('fall', 'push', 7, 0.15)
+    assert (d.mode, d.method, d.max_values, d.area_window) == ('edge', 'push', 7, 0.15)
     class G:                                    # older parameter names still work
         def __init__(s, p): s.p = p
         def get(s, k, d=None): return s.p.get(k, d)
@@ -1028,16 +1031,19 @@ def test_mode_setting_and_reanalyse():
     assert run_result(segs, 'edge')['pa'] == res['edge_result']['pa']
 
 def test_upper_limit_steps_up_then_fails():
-    # no melt lag: the force never dips, so the search climbs by 0.02 and
-    # gives up after PA_LIMIT
-    p, bus, store, r = make()
-    try: r.run(Gcmd(), S(prime_length=0, mode='edge')); assert False
-    except PAError as e: assert 'No dip up to PA 0.200' in str(e), e
+    # a very slow melt: no dip and no overshoot yet at PA_MAX, so the search
+    # climbs by 0.02 and gives up after PA_LIMIT
+    p, bus, store, r = make(tau=0.3)
+    try: r.run(Gcmd(), S(prime_length=0, mode='edge', pa_limit=0.16)); assert False
+    except PAError as e: assert 'No dip and overshoot up to PA 0.160' in str(e), e
     m = store.get_run(1)
     assert m['status'] == 'error'
-    assert [x['pa'] for x in m['segments']] == [0.0, 0.1, 0.12, 0.14, 0.16,
-                                                  0.18, 0.2]
-    assert [x['stage'] for x in m['search']['steps']][1:] == ['upper'] * 6
+    assert [x['pa'] for x in m['segments']] == [0.0, 0.1, 0.12, 0.14, 0.16]
+    assert [x['stage'] for x in m['search']['steps']][1:] == ['upper'] * 4
+    # no melt lag at all: every PA above 0 dips, there is no fall edge
+    p, bus, store, r = make()
+    try: r.run(Gcmd(), S(prime_length=0)); assert False
+    except PAError as e: assert 'Dip already at PA' in str(e), e
 
 def test_upper_limit_raised_until_dip():
     p, bus, store, r = make(tau=0.13)
@@ -1079,8 +1085,8 @@ def test_settings_amounts():
     assert abs(s.per_pa_mm(area) - (slow + 10 * (fast + slow))) < 1e-9
     # area: at most MAX_VALUES (PA 0 measured once) + the longest prime
     assert abs(s.filament_mm(area) - (s.per_pa_mm(area) * 7 + 100)) < 1e-9
-    e = Settings(mode='edge')                          # edge: 14 measurements
-    assert abs(e.filament_mm(area) - (e.per_pa_mm(area) * SEARCH_MAX_TRAINS + 100)) < 1e-9
+    e = Settings(mode='edge')                          # edge: MAX_VALUES too
+    assert abs(e.filament_mm(area) - (e.per_pa_mm(area) * 7 + 100)) < 1e-9
     assert abs(s.per_pa_s() - (0.3 + 1 + 10 * 1.6)) < 1e-9
     assert s.filament_mm(area) < s.max_filament        # defaults fit the cap
 
@@ -1151,52 +1157,100 @@ def test_edge_score_on_synthetic():
     assert sc2['dip'] < -0.1 and sc2['over'] > 0.1, sc2        # too much: both edges
     assert len(sc2['fall_curve']) > 20 and sc2['dt'] > 0
 
-def _pts(rows, over=None):
-    out = []
-    for i, (pa, dip) in enumerate(rows):
-        sc = {'dip': dip, 'dip_se': 0.01, 'limit': 0.03, 'n': 5, 'snr': 60.0,
-              'spread': 1.05, 'drift': 0.0, 'pulse_dips': [dip] * 5,
-              'over': over(pa) if over else None, 'over_se': 0.01 if over else None}
-        out.append({'idx': i, 'pa': pa, 'partial': False, 'piro': sc})
-    return out
+def _bal_segs(rows, n=8, jit=0.004):
+    """PIRO-EDGE pulses: rows of (pa, dip, over), n pulses each around them"""
+    import random
+    rng = random.Random(3)
+    return [{'idx': i, 'pa': pa, 'partial': False,
+             'piro': {'bal': {'dip': [d + rng.gauss(0, jit) for _ in range(n)],
+                              'over': [o + rng.gauss(0, jit) for _ in range(n)]},
+                      'snr': 80.0, 'drift': 0.0, 'n': n, 'dip': 0., 'limit': 0.03,
+                      'spread': 1.0}}
+            for i, (pa, d, o) in enumerate(rows)]
 
-def test_piro_pick_rule():
-    # dip falls 10 per 1.0 PA beyond 0.05; clean before
-    line = lambda pa: 0.02 if pa <= 0.05 else 0.02 - 10 * (pa - 0.05) - 0.02
-    segs = _pts([(pa, line(pa)) for pa in (0.0, 0.03, 0.045, 0.055, 0.06, 0.07, 0.1)])
-    r = analysis.piro_pick(segs)
-    assert abs(r['pa'] - 0.05) < 0.003 and r['grade'], r
-    assert r['fall']['k_ok'] == 0.045 and r['fall']['k_bad'] == 0.055, r['fall']
-    assert r['check'] == 'none'
-    # one blip that does not persist is ignored
-    segs = _pts([(0.0, 0.02), (0.02, -0.05), (0.03, 0.01), (0.05, 0.0),
-                 (0.06, -0.1), (0.07, -0.2)])
-    assert 0.05 <= analysis.piro_pick(segs)['pa'] <= 0.06
-    # never dips: no answer, says the answer is higher
-    r = analysis.piro_pick(_pts([(0.0, 0.02), (0.05, 0.01), (0.1, 0.0)]))
-    assert r['pa'] is None and 'No dip up to' in r['why'], r
-    # a dip at PA 0 raises the floor (OznLab rule): 0.06 at -4 % is not a dip
-    segs = _pts([(0.0, -0.03), (0.04, 0.0), (0.06, -0.04), (0.08, -0.2), (0.1, -0.4)])
-    assert analysis.piro_pick(segs)['fall']['k_bad'] == 0.08
-    # repeats pool: two measurements of 0.055
-    segs = _pts([(0.0, 0.02), (0.045, 0.01), (0.055, -0.04), (0.055, -0.06),
-                 (0.065, -0.15)])
-    pts = analysis.pool([dict(s, idx=i) for i, s in enumerate(segs)])
-    p = [x for x in pts if x['pa'] == 0.055][0]
-    assert p['times'] == 2 and abs(p['dip'] + 0.05) < 1e-9 and p['n'] == 10
-    # speed-up edge overshooting far below the slow-down answer: warning
-    segs = _pts([(pa, line(pa)) for pa in (0.0, 0.03, 0.045, 0.055, 0.06, 0.07)],
-                over=lambda pa: 0.0 if pa < 0.03 else 0.3)
-    r = analysis.piro_pick(segs)
-    assert r['check'] == 'lower' and r['warnings'], r
+def _run215():
+    """Run 215 (Fibreel PLA, 10 ms): per PA mean dip and overshoot"""
+    return [(0.0, -.154, -.050), (0.0465, -.040, -.007), (0.05, .0165, 0.),
+            (0.053, .058, -.002), (0.055, .078, .001), (0.057, .125, .013),
+            (0.059, .148, .032), (0.0725, .271, .223), (0.1, .489, .558)]
 
-def test_predict_from_one_dip():
-    pts = analysis.pool(_pts([(0.0, 0.02), (0.1, -0.5)]))
-    assert abs(analysis.predict(pts) - 0.05) < 1e-9
-    pts = analysis.pool(_pts([(0.0, 0.02), (0.08, -0.15), (0.1, -0.35)]))
-    assert abs(analysis.predict(pts) - 0.065) < 1e-9      # slope from two dips
-    assert analysis.predict(analysis.pool(_pts([(0.0, 0.0), (0.1, 0.01)]))) is None
+def test_edge_balanced_run215():
+    """Halfway between where the dip starts (0.0491) and where the
+    overshoot starts (0.0558): 0.0524 on run 215"""
+    res = analysis.edge_balanced(_bal_segs(_run215()), boot=200)
+    assert abs(res['fall']['k'] - 0.0491) < 0.0008, res['fall']
+    assert abs(res['rise']['k'] - 0.0558) < 0.0015, res['rise']
+    assert abs(res['pa'] - 0.5 * (res['fall']['k'] + res['rise']['k'])) < 1e-4
+    assert res['grade'] == 'good' and 0 < res['unc'] < 0.0015, res
+    assert 0.0725 not in res['fall']['used'] and 0.1 not in res['fall']['used']   # 0.012 window
+    assert res['method'] == 'PIRO-EDGE' and not res['warnings'], res['warnings']
+    # run_result: edge is the default rule
+    segs = _bal_segs(_run215())
+    assert analysis.run_result(segs)['method'] == 'PIRO-EDGE'
 
+def test_edge_balanced_one_edge_and_none():
+    # nothing overshoots below PA 0.1: the result is the fall edge, with a warning
+    rows = [(0.0, -.15, -.05), (0.04, -.05, 0.), (0.05, .02, 0.), (0.06, .15, 0.002),
+            (0.1, .5, .3)]
+    res = analysis.edge_balanced(_bal_segs(rows), boot=100)
+    assert res['rise'].get('k') is None and res['pa'] == round(res['fall']['k'], 4)
+    assert any('Rise edge not found' in w for w in res['warnings'])
+    assert res['grade'] in ('fair', 'poor')
+    # no clean value at all: no result
+    res = analysis.edge_balanced(_bal_segs([(0.0, .1, .1), (0.05, .2, .2), (0.1, .4, .4)]), boot=50)
+    assert res['pa'] is None and res['why'], res
+    # old segments without PIRO-EDGE values: no result, nothing breaks
+    res = analysis.edge_balanced([{'idx': 0, 'pa': 0.05, 'piro': {'dip': 0.1}}])
+    assert res['pa'] is None
+
+def test_fall_and_rise_edge_fits():
+    P = [0.04, 0.045, 0.05, 0.055, 0.06]
+    k = analysis.fall_edge(P, [15 * (p - 0.048) for p in P])
+    assert abs(k[0] - 0.048) < 1e-9 and k[3] == P
+    O = [0., 0.001, -0.001, 0.07, 0.14]
+    r = analysis.rise_edge(P, O)
+    assert abs(r[0] - 0.050) < 0.0006, r
+    assert analysis.rise_edge(P, [0.] * 5) is None                     # no overshoot
+    assert analysis.fall_edge(P, [0.1] * 5) is None                    # no clean value
+
+def test_edge_search_default():
+    """MODE=edge (default): PA 0, PA_MAX, then values beside both edges;
+    at most MAX_VALUES. The fake printer's melt lag is 0.045"""
+    p, bus, store, r = make(tau=0.045)
+    g = Gcmd()
+    m = store.get_run(r.run(g, S()))
+    assert m['status'] == 'complete', m.get('error')
+    res = m['analysis']['result']
+    assert res['method'] == 'PIRO-EDGE' and res['fall']['k'] and res['rise']['k'], res
+    assert 0.038 < res['pa'] < 0.05, res['pa']
+    pas = [x['pa'] for x in m['segments']]
+    st = [x['stage'] for x in m['search']['steps']]
+    assert pas[:2] == [0.0, 0.1] and len(pas) <= 7 and set(st[2:]) == {'edge'}, (pas, st)
+    assert all(x['dip'] is not None and x['over'] is not None for x in m['search']['steps'])
+    assert any('fall edge' in o and 'rise edge' in o for o in g.out)
+    from pa_loadcell.testrun import AREA_GAP
+    sp = sorted(pas)
+    assert all(b - a >= AREA_GAP - 1e-9 for a, b in zip(sp, sp[1:])), sp
+    r2 = make(tau=0.045)
+    m = r2[2].get_run(r2[3].run(Gcmd(), S(max_values=4)))
+    assert len(m['segments']) == 4                              # capped
+
+def test_old_runs_rescored_for_edge():
+    """a run analysed before PIRO-EDGE balanced is re-scored once"""
+    p, bus, store, r = make(tau=0.045)
+    rid = r.run(Gcmd(), S(max_values=5))
+    import json, os
+    path = os.path.join(store.root, 'run_%04d' % rid, 'meta.json')
+    meta = json.load(open(path))
+    meta['analysis'].pop('edge_v')
+    for e in meta['segments']:
+        e['piro'].pop('bal', None)
+    json.dump(meta, open(path, 'w'))
+    assert store._needs_analysis(store._meta(rid))
+    m = store.get_run(rid)
+    assert m['analysis']['edge_v'] == analysis.EDGE_VERSION
+    assert all('bal' in e['piro'] for e in m['segments'])
+    assert not store._needs_analysis(m)
 
 class KalicoExtruder(Extruder):
     """Kalico's extruder status with a tanh PA model"""
@@ -1246,7 +1300,7 @@ def test_kalico_auto_applies_linear():
     p, bus, store, r = make_kalico(tau=0.045, z=5.0)
     g = Gcmd()
     v = r.auto(g, S(apply=1, restrict=0, reuse_hours=1, filament='PLA', fast_flow=14,
-                    method='push'))
+                    method='push', mode='fall'))
     assert abs(v - 0.049) < 0.006, (v, g.out)
     pas = [l for l in p.log if l.startswith('SET_PRESSURE_ADVANCE')]
     assert pas[-1] == 'SET_PRESSURE_ADVANCE MODEL=linear ADVANCE=%.5f' % v, pas[-2:]

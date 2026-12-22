@@ -171,7 +171,7 @@ canvas.fig{display:block;width:100%}
 .warns{margin:0;padding-left:18px;font-size:13px;color:var(--amber)}
 .how h3{font-size:14px;margin:18px 0 8px;font-weight:650}
 .steps{margin:0 0 12px;padding-left:20px;font-size:13px;line-height:1.55;max-width:90ch}.steps li{margin:2px 0}.steps b{font-weight:600}
-.figs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.figs{display:grid;grid-template-columns:1fr 1fr;gap:12px;grid-auto-flow:dense}.figs figure.wide{grid-column:1/-1}
 .figs figure{margin:0;padding:10px 12px 10px;background:var(--panel2);border:1px solid var(--rule);border-radius:var(--r);min-width:0}
 .figs figcaption{font-size:12px;color:var(--dim);margin-top:6px;line-height:1.45}.figs figcaption b{color:var(--text);font-weight:600}
 .figs .ft{font-size:13px;font-weight:600;margin-bottom:6px}
@@ -1018,7 +1018,7 @@ const ADV=[
  ['Prime','fg3',[['prime_length','Prime length','mm',1,'0 disables','prime'],['prime_flow','Prime flow','mm³/s',.5,'','prime'],['prime_rest','Prime rest','s',.5,''],
    ['prime_steady','Prime until steady','',[['0','Off'],['1','On']],'Keeps priming until the push stops rising'],['prime_max','Prime max','mm',5,'Limit with Prime until steady']]],
  ['Search','fg3',[['upper_step','Upper step','',.005,'Added until above the answer'],['pa_limit','PA limit','',.01,'Fails if still below'],['skip_first','First pulse','',[['1','Skip'],['0','Use']],'']]],
- ['Mode and method','fg',[['mode','Mode','',[['fall','Fall: slow-down area 0'],['area','Area: gap and overshoot equal'],['edge','Edge: no dip after slow-down']],'Rule that judges the curve'],['method','Method','',[['push','Push: Klipper PA, no XY'],['klipper','Klipper: Klipper PA, XY line']],'How each PA value is applied'],
+ ['Mode and method','fg',[['mode','Mode','',[['edge','Edge balanced: halfway between where the dip and the overshoot start'],['fall','Fall: slow-down area 0'],['area','Area: gap and overshoot equal']],'Rule that judges the curve'],['method','Method','',[['push','Push: Klipper PA, no XY'],['klipper','Klipper: Klipper PA, XY line']],'How each PA value is applied'],
    ['area_window','Area window','s',.01,'Force summed after each speed change'],['max_values','Max values','',1,'Area: most PA values per test'],
    ['move_axis','Line axis','',[['Y','Y'],['X','X']],'Klipper method'],['test_accel','Test accel','mm/s²',100,'Capped at max_accel. Push copies it'],['smooth_time','Smooth time','s',.005,'0 = printer value'],
    ['line_length','Line length','mm',1,'0 = automatic. Sets filament per mm'],['line_dir','Line start','',[['0','Centred on test position'],['1','At test position, towards +'],['-1','At test position, towards −']],'']]],
@@ -1067,7 +1067,7 @@ async function saveDefaults(sel){if(!DEF)return;const v=setVals(sel),ch={};for(c
  catch(e){toast('Not saved: '+e.message,8000)}}
 $('#defSave').onclick=()=>saveDefaults('#defForm');$('#posSave').onclick=()=>saveDefaults('#posForm');$('#defReset').onclick=()=>renderSettings('#defForm');
 $$('#setnav button').forEach(b=>b.onclick=()=>{$$('#setnav button').forEach(x=>x.classList.toggle('on',x===b));$('#'+b.dataset.to).scrollIntoView({block:'start',behavior:'smooth'})});
-const MAXN=14,typOf=v=>v.mode==='edge'?7:Math.min(+v.max_values||7,MAXN);
+const MAXN=14,typOf=v=>Math.min(+v.max_values||7,MAXN);
 const RULE={fall:'PIRO-FALL',area:'PIRO-AREA',edge:'PIRO-EDGE'};
 /* result rules that use the area line: fall (slow-down area) and area (rise + fall) */
 const isArea=res=>!!res&&(res.method==='PIRO-AREA'||res.method==='PIRO-FALL');
@@ -1075,7 +1075,7 @@ const areaOf=res=>res?(res.rule==='fall'||res.method==='PIRO-FALL'?res.area_fall
 function plan(v){const A=area(),TYP=typOf(v),fast=v.fast_flow/A*v.fast_time,slow=v.slow_flow/A*v.slow_time,per=slow+v.cycles*(fast+slow),
   prime=v.prime_length>0?v.prime_length:0,primeMax=+v.prime_steady?Math.max(prime,+v.prime_max||0):prime,primeT=prime&&v.prime_flow>0?prime*A/v.prime_flow:0,perS=v.rest_time+v.slow_time+v.cycles*(v.fast_time+v.slow_time),
   vf=v.fast_flow/A,vs=v.slow_flow/A,sm=v.smooth_time>0?v.smooth_time:smoothT(),line=lineOf(v,A,sm),push=line?null:pushOf(v,A);
- return{A,TYP,fast,slow,per,prime,primeT,perS,vf,vs,sm,line,push,filTyp:per*TYP+prime,filMax:per*(v.mode==='edge'?MAXN:TYP)+primeMax,secs:perS*TYP+primeT+(v.prime_rest||0)}}
+ return{A,TYP,fast,slow,per,prime,primeT,perS,vf,vs,sm,line,push,filTyp:per*TYP+prime,filMax:per*TYP+primeMax,secs:perS*TYP+primeT+(v.prime_rest||0)}}
 /* filament mm per toolhead mm of the line (Settings.line in settings.py) */
 function ratioOf(v,A){const ex=DEF&&DEF.extruder||{},cap=.64/A,mr=ex.max_extrude_ratio||cap,L=+v.line_length||0;return L>0?(v.fast_flow*v.fast_time+v.slow_flow*v.slow_time)/(A*L):.85*Math.min(mr,cap)}
 /* push method: the line it copies (Settings.push_plan) */
@@ -1122,7 +1122,7 @@ function summary(){if(!$('#form input')||!DEF)return;const v=formVals(),p=plan(v
  if(v.fast_flow>30)warn.push(`Fast flow ${fmt(v.fast_flow,1)} mm³/s exceeds most hotends`);
  if(v.fast_time<.4)warn.push('Fast time under 0.4 s weakens the rise check');
  const m=Math.floor(p.secs/60),sc=Math.round(p.secs%60),pct=Math.min(100,p.filMax/v.max_filament*100);
- $('#sum').innerHTML=`${SI(TI.list)}<div>PA values <b>${v.mode==='edge'?'~'+p.TYP:'up to '+p.TYP}</b> <span class="sub">${v.mode==='edge'?'max '+MAXN:esc(RULE[v.mode]||'PIRO-FALL')}</span></div>
+ $('#sum').innerHTML=`${SI(TI.list)}<div>PA values <b>up to ${p.TYP}</b> <span class="sub">${esc(RULE[v.mode]||'PIRO-EDGE')}</span></div>
   ${SI(TI.clock)}<div>Duration <b>~${m}:${String(sc).padStart(2,'0')}</b> <span class="sub">${fmt(p.perS,1)} s per PA value</span></div>
   ${SI(TI.spool)}<div>Filament <b>~${p.filTyp.toFixed(0)} mm</b> <span class="sub">max ${p.filMax.toFixed(0)} / ${fmt(v.max_filament,0)}</span><div class="meter ${pct>=100?'bad':pct>80?'warn':''}"><i style="width:${pct}%"></i></div></div>
   ${SI(TI.drop)}<div>Fast pulse <b>${p.fast.toFixed(2)} mm</b> at ${p.vf.toFixed(1)} mm/s <span class="sub">Smooth time ${Math.round(p.sm*1000)} ms</span></div>
@@ -1256,48 +1256,32 @@ function figPath(cv,sr,res,o={}){const steps=(sr&&sr.steps)||[];
   s.stage==='repeat'?dot(c,x,y,4.5,css('--panel2'),col):dot(c,x,y,4.5,col);
   if(s.stage!=='repeat'){const below=!hot(s)&&y+16<F.T+F.ph-2;label(c,fpa(s.pa),x,below?y+16:y-9,F.dim,'center')}})}
 
-/* D: dip after the slow-down against PA, the line and where it crosses zero */
-function figDips(cv,res,full){const P0=(res&&res.points)||[];
- if(P0.length<2){emptyFig(cv,'Not enough PA values');return}
- const fe=res.fall||{},floor=res.floor||0,lim=P0.map(p=>Math.max(p.limit,floor)).sort((a,b)=>a-b)[P0.length>>1];
- /* zoom on the corner: values far from it only squeeze the picture */
- let x0=0,x1=Math.max(...P0.map(p=>p.pa))*1.06||.1;
- if(fe.k_ok!=null&&fe.k!=null&&!full){const near=[fe.k_ok,fe.k_bad,...(fe.used||[]),fe.k].filter(v=>v!=null),span=Math.max(.012,Math.max(...near)-Math.min(...near));
-  x0=Math.max(0,Math.min(...near)-span*.6);x1=Math.max(...near)+span*.5}
+/* PIRO-EDGE balanced: dip and overshoot against PA, the fall edge (dip
+   line), the rise edge (where the overshoot starts) and halfway between */
+function figBal(cv,res){if(!cv)return;const P0=((res&&res.points)||[]).filter(p=>p.dip!=null&&p.over!=null);
+ if(P0.length<2){emptyFig(cv,'No PIRO-EDGE data (re-analyse)');return}
+ const own=res.method==='PIRO-EDGE',eb=own?res:(res.edge_result||{}),fe=res.fall||{},re=res.rise||{},k=eb.pa,ku=eb.unc,ks=[fe.k,re.k,k].filter(v=>v!=null);
+ let x0=0,x1=Math.max(...P0.map(p=>p.pa))*1.04||.1;
+ if(ks.length){x0=Math.max(0,Math.min(...ks)-.016);x1=Math.max(...ks)+.016}
  const P=P0.filter(p=>p.pa>=x0-1e-9&&p.pa<=x1+1e-9),out=P0.length-P.length;
- const ys=P.map(p=>p.dip),y0=Math.min(-lim*1.6,...ys.map((v,i)=>v-2*(P[i].dip_se||0)))-.02,y1=Math.max(.06,...ys.map((v,i)=>v+2*(P[i].dip_se||0)))+.02;
- const F=fig(cv,{x0,x1,y0,y1,zero:true,yt:v=>Math.round(v*100)+'%',xt:v=>v.toFixed(x1-x0<.06?3:2),L:44});if(!F)return;const c=F.c;
- c.fillStyle=css('--rec');c.globalAlpha=.07;c.fillRect(F.L,F.Y(-lim),F.pw,F.Y(y0)-F.Y(-lim));c.globalAlpha=1;
- hline(c,F,-lim,css('--rec'),[4,4]);label(c,'noise limit −'+Math.round(lim*100)+'%',F.L+6,F.Y(-lim)+14,css('--rec'));
- if(fe.line&&fe.used&&fe.used.length){const a=fe.line.a,b=fe.line.b,xa=Math.max(x0,Math.min(fe.k??1,...fe.used)-.003),xb=Math.min(x1,Math.max(...fe.used)+.003);
-  c.save();c.beginPath();c.rect(F.L,F.T,F.pw,F.ph);c.clip();c.strokeStyle=css('--amber');c.lineWidth=1.8;c.beginPath();c.moveTo(F.X(xa),F.Y(a+b*xa));c.lineTo(F.X(xb),F.Y(a+b*xb));c.stroke();c.restore()}
- const k=fe.k;if(k!=null){const u=res.unc&&res.measured?res.unc*res.measured/res.pa:res.unc||0;c.fillStyle=css('--amber');c.globalAlpha=.13;c.fillRect(F.X(k-u),F.T,Math.max(2,F.X(k+u)-F.X(k-u)),F.ph);c.globalAlpha=1;
-  vline(c,F,k,css('--amber'));const lt='edge '+k.toFixed(4),right=F.X(k)>F.L+F.pw*.6;label(c,lt,F.X(k)+(right?-6:6),F.T+12,css('--amber'),right?'right':'left',css('--panel2'))}
- P.forEach(p=>{const bad=-p.dip>Math.max(p.limit,floor),col=bad?css('--rec'):css('--trace'),x=F.X(p.pa);
-  if(p.dip_se){c.strokeStyle=col;c.lineWidth=1;c.beginPath();c.moveTo(x,F.Y(p.dip-2*p.dip_se));c.lineTo(x,F.Y(p.dip+2*p.dip_se));c.stroke()}
-  dot(c,x,F.Y(p.dip),p.times>1?5:4,col);if(p.times>1)dot(c,x,F.Y(p.dip),7.5,null,col)});
- if(out)label(c,out+' out of view',F.L+6,F.T+F.ph-6,F.dim,'left')}
-
-/* C: the averaged force after the slow-down for the values around the answer */
-function curveSet(m,res){const fe=(res&&res.fall)||{},segs=m.segments.filter(s=>s.piro&&s.piro.fall_curve&&!s.partial);if(!segs.length)return[];
- let pick=[];if(fe.k_ok!=null){const want=new Set([fe.k_ok,...(fe.used||[])].map(v=>+v.toFixed(5)));
-  const below=segs.filter(s=>s.pa<fe.k_ok&&s.pa>0).sort((a,b)=>b.pa-a.pa)[0];if(below)want.add(+below.pa.toFixed(5));
-  for(const v of want){const s=segs.filter(x=>Math.abs(x.pa-v)<1e-6).pop();if(s)pick.push(s)}}
- if(pick.length<2)pick=segs.slice().sort((a,b)=>a.pa-b.pa).filter((s,i,a)=>i%Math.ceil(a.length/5)===0);
- return pick.sort((a,b)=>a.pa-b.pa).slice(0,6)}
-function mix(a,b,t){const h=x=>[1,3,5].map(i=>parseInt(x.slice(i,i+2),16)),A=h(a),B=h(b);return'rgb('+A.map((v,i)=>Math.round(v+(B[i]-v)*t)).join(',')+')'}
-function smooth(v,n){if(n<2)return v;const o=[];let acc=0;for(let i=0;i<v.length;i++){acc+=v[i];if(i>=n)acc-=v[i-n];o.push(acc/Math.min(i+1,n))}return o.map((x,i)=>o[Math.min(v.length-1,i+(n>>1))])}
-function figCurves(cv,m,res){const set=curveSet(m,res);if(!set.length){emptyFig(cv,'No pulse data');return}
- const floor=(res&&res.floor)||0,tmax=Math.max(...set.map(s=>s.piro.start+s.piro.fall_curve.length*s.piro.dt));
- const C=set.map(s=>smooth(s.piro.fall_curve,Math.max(1,Math.round(.012/s.piro.dt))));
- let lo=Math.min(-.08,...C.map(v=>Math.min(...v))),hi=Math.min(.45,Math.max(.1,...C.map(v=>Math.max(...v))));
- const F=fig(cv,{x0:0,x1:tmax*1000,y0:lo-.02,y1:hi+.02,zero:true,yt:v=>Math.round(v*100)+'%',xt:v=>Math.round(v)+' ms',L:44,T:24});if(!F)return;const c=F.c;
- const lim=Math.max(set[0].piro.limit,floor);hline(c,F,-lim,css('--rec'),[4,4]);
- const tc=css('--trace'),rc=css('--rec');let lx=F.L;
- set.forEach((s,i)=>{const t=set.length>1?i/(set.length-1):0,col=tc.startsWith('#')&&rc.startsWith('#')?mix(tc,rc,t):tc,p=s.piro;
-  c.save();c.beginPath();c.rect(F.L,F.T,F.pw,F.ph);c.clip();c.strokeStyle=col;c.lineWidth=1.8;c.beginPath();C[i].forEach((v,j)=>{const x=F.X((p.start+j*p.dt)*1000),y=F.Y(v);j?c.lineTo(x,y):c.moveTo(x,y)});c.stroke();c.restore();
-  const tx=fpa(s.pa);c.fillStyle=col;c.fillRect(lx,8,12,3);label(c,tx,lx+16,13,F.dim);lx+=24+c.measureText(tx).width});
- label(c,'baseline',F.L+F.pw-4,F.Y(0)-5,F.dim,'right')}
+ const vals=P.flatMap(p=>[p.dip-2*(p.dip_se||0),p.dip+2*(p.dip_se||0),p.over-2*(p.over_se||0),p.over+2*(p.over_se||0)]);
+ const y0=Math.min(-.06,...vals)-.02,y1=Math.max(.08,...vals)+.03;
+ const F=fig(cv,{x0,x1,y0,y1,zero:true,yt:v=>Math.round(v*100)+'%',xt:v=>v.toFixed(x1-x0<.06?3:2),L:44,T:22});if(!F)return;
+ const c=F.c,am=css('--amber'),cd=css('--trace'),co=css('--rec'),used=new Set((fe.used||[]).map(v=>+(+v).toFixed(6)));
+ c.save();c.beginPath();c.rect(F.L,F.T,F.pw,F.ph);c.clip();
+ if(k!=null&&ku){c.fillStyle=am;c.globalAlpha=.14;c.fillRect(F.X(k-ku),F.T,Math.max(2,F.X(k+ku)-F.X(k-ku)),F.ph);c.globalAlpha=1}
+ if(fe.line&&fe.used&&fe.used.length){const a=fe.line.a,b=fe.line.b,xa=Math.min(...fe.used)-.002,xb=Math.max(...fe.used)+.002;
+  c.strokeStyle=cd;c.lineWidth=1.6;c.beginPath();c.moveTo(F.X(xa),F.Y(a+b*xa));c.lineTo(F.X(xb),F.Y(a+b*xb));c.stroke()}
+ if(re.k!=null&&re.slope!=null){const lv=re.level||0;c.strokeStyle=co;c.lineWidth=1.6;c.beginPath();c.moveTo(F.X(x0),F.Y(lv));c.lineTo(F.X(re.k),F.Y(lv));c.lineTo(F.X(x1),F.Y(lv+re.slope*(x1-re.k)));c.stroke()}
+ c.restore();
+ if(fe.k!=null)vline(c,F,fe.k,cd,[4,4]);if(re.k!=null)vline(c,F,re.k,co,[4,4]);if(k!=null)vline(c,F,k,am);
+ for(const[key,se,col]of[['dip','dip_se',cd],['over','over_se',co]])P.forEach(p=>{const x=F.X(p.pa),v=p[key];
+  if(p[se]){c.strokeStyle=col;c.lineWidth=1;c.beginPath();c.moveTo(x,F.Y(v-2*p[se]));c.lineTo(x,F.Y(v+2*p[se]));c.stroke()}
+  key==='dip'&&!used.has(+(+p.pa).toFixed(6))?dot(c,x,F.Y(v),4,css('--panel2'),col):dot(c,x,F.Y(v),4,col)});
+ const tag=(v,t,col,row)=>{if(v==null)return;const right=F.X(v)>F.L+F.pw*.62;label(c,t+' '+(+v).toFixed(4),F.X(v)+(right?-6:6),F.T+12+row*14,col,right?'right':'left',css('--panel2'))};
+ tag(k,own?'result':'edge',am,0);tag(fe.k,'fall edge',cd,1);tag(re.k,'rise edge',co,2);
+ c.fillStyle=cd;c.fillRect(F.L+4,6,12,3);label(c,'dip',F.L+20,11,F.dim);c.fillStyle=co;c.fillRect(F.L+48,6,12,3);label(c,'overshoot',F.L+64,11,F.dim);
+ if(out)label(c,out+' out of view',F.L+F.pw-6,F.T+F.ph-6,F.dim,'right')}
 
 /* B: one pulse of the first value that dips: levels, baseline, the dip */
 async function figPulse(cv,m,res,cap){const fe=(res&&res.fall)||{};let e=null;
@@ -1326,39 +1310,41 @@ async function figPulse(cv,m,res,cap){const fe=(res&&res.fall)||{};let e=null;
  const bv=best?best.v:0;
  if(cap)cap.innerHTML=`PA <b>${esc(fpa(seg.pa))}</b>, pulse 2. Baseline joins the slow levels. `+(bv<0?`Dip <b>${Math.round(-bv*100)}%</b> of step.`:`No dip, <b>${Math.round(bv*100)}%</b> above baseline.`)}
 
-function stepsHTML(m,res){const sr=m.search,P=res.points||[],fe=res.fall||{},ar=areaOf(res),L=[],fallR=res.method==='PIRO-FALL';const lim0=P.length?Math.round(Math.max(P[0].limit,res.floor||0)*100):3;
- const ms=v=>v==null?'-':(v>0?'+':'')+(+v).toFixed(1)+' ms';
+function stepsHTML(m,res){const sr=m.search,fe=res.fall||{},re=res.rise||{},ar=areaOf(res),L=[],fallR=res.method==='PIRO-FALL';
+ const ms=v=>v==null?'-':(v>0?'+':'')+(+v).toFixed(1)+' ms',pc=v=>v==null?'-':(v>0?'+':'')+(v*100).toFixed(1)+'%';
  if(sr&&sr.steps&&sr.steps.length){const S=sr.steps,ref=S.filter(s=>s.stage==='reference'),up=S.filter(s=>s.stage==='upper'),areaS=S.some(s=>s.verdict==='over'||s.verdict==='under');
   if(areaS){const an=fallR?'fall area':'area';if(ref.length)L.push(`<b>Reference (PA 0).</b> ${an[0].toUpperCase()+an.slice(1)} ${ms(ref[ref.length-1].balance)}.`);
    if(up.length)L.push(`<b>Upper limit.</b> ${up.map(s=>`PA ${esc(s.pa)} ${an} ${ms(s.balance)}`).join(', ')}.`);
    const rest=S.filter(s=>s.stage==='area');if(rest.length)L.push(`<b>Beside the crossing.</b> ${rest.map(s=>`${esc(s.pa)} ${ms(s.balance)}`).join(', ')}.`)}
-  else{if(ref.length){const d0=ref[ref.length-1].dip;L.push(`<b>Reference (PA 0).</b> ${d0<-.005?'Dip '+Math.round(-d0*100)+'% (noise)':'Min '+Math.round(Math.max(0,d0)*100)+'% above baseline'}. Noise limit ${lim0}%${res.floor?', floor '+Math.round(res.floor*100)+'%':''}.`)}
-   if(up.length)L.push(`<b>Upper limit.</b> ${up.map(s=>`PA ${esc(s.pa)} ${s.verdict==='dips'?'dips '+pct(s.dip).replace('-',''):'no dip'}`).join(', ')}.`);
-   const pr=S.find(s=>s.prediction!=null);if(pr)L.push(`<b>Estimate.</b> ${(+pr.prediction).toFixed(4)} from dip depth.`);
-   const rest=S.filter(s=>['bracket','refine','confirm','repeat'].includes(s.stage));if(rest.length)L.push(`<b>Refine.</b> ${rest.map(s=>`${esc(s.pa)}${s.stage==='repeat'?' (repeat)':''} ${s.verdict==='dips'?'dip':'clean'}`).join(', ')}.`)}}
+  else if(S.some(s=>s.over!==undefined)){
+   if(ref.length)L.push(`<b>Reference (PA 0).</b> Dip ${pc(ref[0].dip)}, overshoot ${pc(ref[0].over)}.`);
+   if(up.length)L.push(`<b>Upper limit.</b> ${up.map(s=>`PA ${esc(s.pa)} dip ${pc(s.dip)}, overshoot ${pc(s.over)}`).join('; ')}.`);
+   const rest=S.filter(s=>s.stage==='edge');if(rest.length)L.push(`<b>Beside the edges.</b> ${rest.map(s=>`${esc(s.pa)} (dip ${pc(s.dip)}, overshoot ${pc(s.over)})`).join(', ')}.`)}
+  else L.push(`<b>Search.</b> ${S.length} values (older PIRO-EDGE search).`)}
  else L.push(`<b>Fixed list.</b> ${m.segments.length} values, ${esc(Math.min(...m.segments.map(s=>s.pa)))} to ${esc(Math.max(...m.segments.map(s=>s.pa)))}.`);
  const pu=m.push;if(m.pa_method==='klipper')L.push(`<b>Method.</b> Klipper PA on a ${m.line?fmt(m.line.length,1)+' mm ':''}line, no conversion.`);
  else if(pu)L.push(`<b>Method.</b> Push: Klipper PA without XY, as on a ${fmt(pu.ratio*(m.filament_area||2.405),2)} mm² line at ${fmt(pu.accel,0)} mm/s². No conversion.`);
+ if(!isArea(res)){
+  if(fe.k!=null)L.push(`<b>Fall edge.</b> The dip after the slow-down reaches 0 at <b>${(+fe.k).toFixed(4)}</b>${fe.se!=null?' &plusmn; '+(+fe.se).toFixed(4):''} (line through ${(fe.used||[]).length} values within 0.012, 10 ms smoothing).`);
+  else if(fe.why)L.push(`<b>Fall edge.</b> ${esc(fe.why)}.`);
+  if(re.k!=null)L.push(`<b>Rise edge.</b> The overshoot after the speed-up starts at <b>${(+re.k).toFixed(4)}</b>${re.se!=null?' &plusmn; '+(+re.se).toFixed(4):''} (flat below it, then it grows about ${(+re.slope||0).toFixed(0)}% of the step per 0.01 PA).`);
+  else if(re.why)L.push(`<b>Rise edge.</b> ${esc(re.why)}.`);
+  if(res.pa!=null&&fe.k!=null&&re.k!=null)L.push(`<b>Balanced.</b> Halfway: <b>${esc(res.pa)}</b> &plusmn; ${esc(res.unc)} (pulse bootstrap, both edges together).`)}
  const aname=fallR?'Fall area line':'Area line';
  if(ar.k!=null)L.push(`<b>${aname}.</b> Crosses 0 at <b>${(+ar.k).toFixed(4)}</b> &plusmn; ${(+ar.se).toFixed(4)} (${(ar.used||[]).length} values, R² ${(+ar.r2).toFixed(3)}; &plusmn; from the line and the pulse noise${ar.fit!=null?` ${(+ar.fit).toFixed(4)}`:''}, pulse bootstrap ${ar.bootstrap!=null?(+ar.bootstrap).toFixed(4):'-'})${isArea(res)?'':'. Not used: the result rule is PIRO-EDGE'}.`);
  else if(ar.why)L.push(`<b>${aname}.</b> ${esc(ar.why)}.`);
  const cmpR=[];if(res.method!=='PIRO-FALL'&&(res.fall_result||{}).pa!=null)cmpR.push(`fall ${esc(res.fall_result.pa)} &plusmn; ${esc(res.fall_result.unc)}`);
  if(res.method!=='PIRO-AREA'&&(res.area_result||{}).pa!=null)cmpR.push(`area ${esc(res.area_result.pa)} &plusmn; ${esc(res.area_result.unc)}`);
- if((res.edge_result||{}).pa!=null&&res.method!=='PIRO-EDGE')cmpR.push(`edge ${esc(res.edge_result.pa)}`);
+ if((res.edge_result||{}).pa!=null&&res.method!=='PIRO-EDGE')cmpR.push(`edge ${esc(res.edge_result.pa)} &plusmn; ${esc(res.edge_result.unc)}`);
  if(cmpR.length)L.push(`<b>Other rules, same data.</b> ${cmpR.join(', ')}. Not used.`);
- if(fe.k!=null)L.push(`<b>Edge.</b> Clean ${esc(fe.k_ok)}, dip ${esc(fe.k_bad)}. Line fit (${fe.line?fe.used.length:2} values): <b>${fe.k.toFixed(4)}</b>${isArea(res)?'. Not used: the result rule is '+esc(res.method):''}.`);
- if(res.measured!=null&&res.pa!=null)L.push(`<b>Smooth time correction (${Math.round((res.smooth||.04)*1000)} ms).</b> ${esc(res.measured)} &rarr; <b>${esc(res.pa)}</b>.`);
- const re=res.rise||{};if(!isArea(res)){if(re.k!=null)L.push(`<b>Rise check.</b> Overshoot from ${re.k.toFixed(4)}, ${res.check==='lower'?'<span style="color:var(--amber)">below the edge</span>':res.check==='agrees'?'agrees':'above the edge'}.`);
-  else if(fe.k!=null)L.push('<b>Rise check.</b> No overshoot in range.')}
  return`<ol class="steps">${L.map(x=>'<li>'+x+'</li>').join('')}</ol>`}
-
 /* the other sensor of a 'both' run: its own answer, never applied */
 function channelHTML(m){const ch=(m.analysis||{}).channels;if(!ch)return'';const nm={eddy:'Eddy',load_cell:'Load cell'};
  return Object.entries(ch).map(([k,r])=>`<div class="small dim">${esc(nm[k]||k)} (compared, not applied): ${r.pa!=null?`<b>${esc(r.pa)}</b> &plusmn; ${esc(r.unc)} ${gradeHTML(r.grade)}`:esc(r.why||'no result')}</div>`).join('')}
-function answerHTML(m,res){if(!res||res.pa==null){const st=m.status;return`<div class="answer none"><div class="side"><div class="k">${esc(res&&res.method||'PIRO-EDGE')}</div><div class="pav">${{cancelled:'Cancelled',interrupted:'Interrupted'}[st]||'No result'}</div>${isArea(res)&&(res.edge_result||{}).pa!=null?`<div class="small dim">No-dip edge ${esc(res.edge_result.pa)}</div>`:''}
-  <div>${esc(m.error||res&&res.why||'not enough data')}</div>${res&&!isArea(res)&&res.fall&&res.fall.status==='no_dip'?'<div class="small dim">No dip at any value. Check for filament slip or a partial clog, then raise PA limit in Settings.</div>':''}${channelHTML(m)}</div></div>`}
+function answerHTML(m,res){if(!res||res.pa==null){const st=m.status;return`<div class="answer none"><div class="side"><div class="k">${esc(res&&res.method||'PIRO-EDGE')}</div><div class="pav">${{cancelled:'Cancelled',interrupted:'Interrupted'}[st]||'No result'}</div>${isArea(res)&&(res.edge_result||{}).pa!=null?`<div class="small dim">Edge ${esc(res.edge_result.pa)}</div>`:''}
+  <div>${esc(m.error||res&&res.why||'not enough data')}</div>${res&&!isArea(res)&&res.fall&&/^No dip/.test(res.fall.why||'')?'<div class="small dim">No dip at any value. Check for filament slip or a partial clog, then raise PA limit in Settings.</div>':''}${channelHTML(m)}</div></div>`}
  const pa=esc(res.pa),cmd='SET_PRESSURE_ADVANCE ADVANCE='+pa,er=res.edge_result||{},fr=res.fall_result||{},arr=res.area_result||{},O=[];
- if(res.method!=='PIRO-FALL'&&fr.pa!=null)O.push('Fall '+esc(fr.pa));if(res.method!=='PIRO-AREA'&&arr.pa!=null)O.push('Area '+esc(arr.pa));if(res.method!=='PIRO-EDGE'&&er.pa!=null)O.push('No-dip edge '+esc(er.pa));
+ if(res.method!=='PIRO-FALL'&&fr.pa!=null)O.push('Fall '+esc(fr.pa));if(res.method!=='PIRO-AREA'&&arr.pa!=null)O.push('Area '+esc(arr.pa));if(res.method!=='PIRO-EDGE'&&er.pa!=null)O.push('Edge '+esc(er.pa));
  return`<div class="answer"><div><div class="k">Pressure advance · ${esc(res.method||'PIRO-EDGE')}</div><div class="pav"><span class="pvt">${pa}</span><span class="pxv">${pixel(String(res.pa),11)}</span><small>&plusmn; ${esc(res.unc)}</small></div>${O.length?`<div class="small dim">${O.join(' · ')}</div>`:''}${channelHTML(m)}</div>
   <div class="side"><div class="row">${gradeHTML(res.grade)}<span class="small dim">${res.grade==='good'?'Ready to use':res.grade==='fair'?'Verify with a print':'Low confidence, repeat the test'}</span></div>
    <div class="cmdline"><code>${cmd}</code><button class="quiet cp" data-cp="${cmd}">Copy</button><button class="quiet usepick" data-pa="${pa}">Set as pick</button></div>
@@ -1370,10 +1356,12 @@ async function openRun(id,box){let m;try{m=await api('run',{run:id},120000)}catc
 const thumbs=[];
 function drawThumb(cv,s,res){const p=s.piro,F=p&&fig(cv,{x0:0,x1:1,y0:-.35,y1:.35,L:1,R:1,T:2,B:2,ystep:10,xticks:[]});if(!F)return;const c=F.c;
  c.fillStyle=css('--panel2');c.fillRect(0,0,F.w,F.h);hline(c,F,0,F.dim);const lim=Math.max(p.limit,(res&&res.floor)||0);hline(c,F,-lim,css('--rec'),[2,3]);
- const n=p.fall_curve.length,col=-p.dip>lim?css('--rec'):css('--trace');c.strokeStyle=col;c.lineWidth=1.4;c.beginPath();
+ const n=p.fall_curve.length,bd=balMean(p,'dip'),col=(bd!=null?bd>0:-p.dip>lim)?css('--rec'):css('--trace');c.strokeStyle=col;c.lineWidth=1.4;c.beginPath();
  p.fall_curve.forEach((v,j)=>{const x=F.L+j/(n-1)*F.pw,y=F.Y(clamp(v,-.35,.35));j?c.lineTo(x,y):c.moveTo(x,y)});c.stroke()}
 function drawThumbs(){for(let i=thumbs.length-1;i>=0;i--)if(!thumbs[i][0].isConnected)thumbs.splice(i,1);for(const[cv,s,res]of thumbs)drawThumb(cv,s,res)}
 const resOf=m=>(m.analysis||{}).result||null;
+/* PIRO-EDGE balanced: mean dip / overshoot of one PA value (+ = too much PA) */
+const balMean=(p,k)=>p&&p.bal&&p.bal[k]&&p.bal[k].length?p.bal[k].reduce((a,b)=>a+b,0)/p.bal[k].length:null;
 /* the settings a test ran with: temperature, flows, times */
 function runInfoHTML(m){const s=m.settings||{},n=(m.segments||[]).length,secs=(m.segments||[]).reduce((a,x)=>a+(x.duration||0),0),lm=m.leg_mm||{};
  const used=lm.fast!=null&&s.cycles?n*(lm.slow+s.cycles*(lm.fast+lm.slow))+(m.prime?m.prime.mm:(s.prime_length||0)):null,f=(v,d)=>v==null?'-':fmt(+v,d);
@@ -1393,30 +1381,27 @@ function renderRun(id,box){const m=meta[id],st=m.settings||{},test=m.kind==='tes
   ${m.error&&test&&res&&res.pa!=null?`<div style="color:var(--amber);margin-bottom:8px">${esc(m.error)}</div>`:''}
   ${test?`<div class="how"><h3>${res&&res.pa!=null?'Analysis':'Analysis'}</h3>${res?stepsHTML(m,res):''}
    <div class="figs">
-    ${m.search&&m.search.steps&&m.search.steps.length?`<figure><div class="ft">Search path</div><canvas class="fig f-path" style="height:200px"></canvas><figcaption>${m.search.steps.some(x=>x.verdict==='over'||x.verdict==='under')?'Teal: area below 0 (gap). Red: above 0 (overshoot). Amber: crossing estimates.':'Teal: clean. Red: dip. Grey band: remaining range. Amber: estimates.'}</figcaption></figure>`
+    ${m.search&&m.search.steps&&m.search.steps.length?`<figure><div class="ft">Search path</div><canvas class="fig f-path" style="height:200px"></canvas><figcaption>${m.search.steps.some(x=>x.verdict==='over'||x.verdict==='under')?'Teal: area below 0 (gap). Red: above 0 (overshoot). Amber: crossing estimates.':'Teal: no dip. Red: dips after the slow-down. Amber: the halfway estimate before each value.'}</figcaption></figure>`
      :`<figure><div class="ft">Tested values</div><canvas class="fig f-path" style="height:200px"></canvas><figcaption>Fixed list (pre PIRO-EDGE run). Teal: clean. Red: below the noise limit.</figcaption></figure>`}
     ${isArea(res)?`
-    <figure><div class="ft">${res.method==='PIRO-FALL'?'Fall area':'Area balance'} vs PA</div><canvas class="fig f-area" style="height:200px"></canvas><figcaption>${res.method==='PIRO-FALL'?'Area after the slow-down, in ms of the full step: below 0 the force lags (too little PA), above 0 it dips (too much).':'Gap and overshoot after both speed changes, in ms of the full step.'} &plusmn;2 SE. Amber: the line through the values beside the answer (hollow: left out) and where it crosses 0. Teal dashed: no-dip edge.</figcaption></figure>
+    <figure><div class="ft">${res.method==='PIRO-FALL'?'Fall area':'Area balance'} vs PA</div><canvas class="fig f-area" style="height:200px"></canvas><figcaption>${res.method==='PIRO-FALL'?'Area after the slow-down, in ms of the full step: below 0 the force lags (too little PA), above 0 it dips (too much).':'Gap and overshoot after both speed changes, in ms of the full step.'} &plusmn;2 SE. Amber: the line through the values beside the answer (hollow: left out) and where it crosses 0. Teal dashed: PIRO-EDGE balanced.</figcaption></figure>
     <figure><div class="ft">Pulse at the result</div><canvas class="fig f-shape" style="height:200px"></canvas><figcaption class="cap-shape">Speed-up and slow-down overlaid, at the tested value nearest the result.</figcaption></figure>
     <figure><div class="ft">Tolerance narrowing</div><canvas class="fig f-narrow" style="height:200px"></canvas><figcaption>The area result and its &plusmn; after each PA value, in the order tested. Faded: PA 0 and PA max were still in the line.</figcaption></figure>
     <figure><div class="ft">Pulse trace</div><canvas class="fig f-pulse" style="height:200px"></canvas><figcaption class="cap-pulse">Loading</figcaption></figure>
-    <figure><div class="ft">Slow-down response</div><canvas class="fig f-curves" style="height:200px"></canvas><figcaption>Median per PA value, as a fraction of the step. Red dashed: noise limit.</figcaption></figure>
-    <figure><div class="ft">Dip vs PA</div><canvas class="fig f-dips" style="height:200px"></canvas><figcaption>&plusmn;2 SE, ringed: tested twice. Amber: line fit${res&&res.measured!=null?' before smooth time correction':''}.</figcaption></figure>`:`
-    <figure><div class="ft">Pulse trace</div><canvas class="fig f-pulse" style="height:200px"></canvas><figcaption class="cap-pulse">Loading</figcaption></figure>
-    <figure><div class="ft">Slow-down response</div><canvas class="fig f-curves" style="height:200px"></canvas><figcaption>Median per PA value, as a fraction of the step. Red dashed: noise limit.</figcaption></figure>
-    <figure><div class="ft">Dip vs PA</div><canvas class="fig f-dips" style="height:200px"></canvas><figcaption>&plusmn;2 SE, ringed: tested twice. Amber: line fit${res&&res.measured!=null?' before smooth time correction':''}.</figcaption></figure>
-    <figure><div class="ft">Area balance vs PA</div><canvas class="fig f-area" style="height:200px"></canvas><figcaption>Gap and overshoot after both speed changes, in ms of the full step. &plusmn;2 SE. Amber: the line through the values beside the answer (hollow: left out) and where it crosses 0. Teal dashed: no-dip edge.</figcaption></figure>
+    <figure class="wide"><div class="ft">Edge balance vs PA</div><canvas class="fig f-bal" style="height:240px"></canvas><figcaption>PIRO-EDGE balanced on the same data, for comparison (not used). Teal: dip after the slow-down. Red: overshoot after the speed-up. Dashed: the two edges. Amber: halfway.</figcaption></figure>`:`
+    <figure class="wide"><div class="ft">Edge balance vs PA</div><canvas class="fig f-bal" style="height:260px"></canvas><figcaption>Teal: dip after the slow-down. Red: overshoot after the speed-up. Both in % of the pressure step, &plusmn;2 SE (+ = too much PA). Teal dashed: the fall edge (dip line through the values within 0.012, filled). Red dashed: the rise edge (where the overshoot starts). Amber: halfway, the result, with its &plusmn;.</figcaption></figure>
     <figure><div class="ft">Pulse at the result</div><canvas class="fig f-shape" style="height:200px"></canvas><figcaption class="cap-shape">Speed-up and slow-down overlaid, at the tested value nearest the result.</figcaption></figure>
-    <figure><div class="ft">Tolerance narrowing</div><canvas class="fig f-narrow" style="height:200px"></canvas><figcaption>The area result and its &plusmn; after each PA value, in the order tested. Faded: PA 0 and PA max were still in the line.</figcaption></figure>`}
+    <figure><div class="ft">Pulse trace</div><canvas class="fig f-pulse" style="height:200px"></canvas><figcaption class="cap-pulse">Loading</figcaption></figure>
+    <figure><div class="ft">Area balance vs PA</div><canvas class="fig f-area" style="height:200px"></canvas><figcaption>Gap and overshoot after both speed changes, in ms of the full step, for comparison (PIRO-AREA, not used). &plusmn;2 SE.</figcaption></figure></figure>`}
    </div></div>
    <h3 style="font-size:14px;margin:18px 0 4px">All PA values</h3><div class="small dim">Click to open the trace.</div>`:''}
-  <div class="grid">${m.segments.map(s=>{const p=s.piro,am=isArea(res),fl=res&&res.method==='PIRO-FALL',ab=p&&p.area?(fl?p.area.fall:p.area.balance):null,bad=p&&(am&&ab!=null?ab>0:-p.dip>limOf(s));return`<div class="pa card ${test&&p?(bad?'dip':'ok'):''} ${s.idx===near?'pick':''}" data-i="${esc(s.idx)}" role="button" tabindex="0" aria-pressed="false" title="${esc(s.samples)} samples${s.partial?', partial':''}">
+  <div class="grid">${m.segments.map(s=>{const p=s.piro,am=isArea(res),fl=res&&res.method==='PIRO-FALL',ab=p&&p.area?(fl?p.area.fall:p.area.balance):null,bd=balMean(p,'dip'),bo=balMean(p,'over'),bad=p&&(am&&ab!=null?ab>0:bd!=null?bd>0:-p.dip>limOf(s));return`<div class="pa card ${test&&p?(bad?'dip':'ok'):''} ${s.idx===near?'pick':''}" data-i="${esc(s.idx)}" role="button" tabindex="0" aria-pressed="false" title="${esc(s.samples)} samples${s.partial?', partial':''}">
    <canvas></canvas><div class="t num"><b>${test?esc(fpa(s.pa)):fdur(s.duration||0)}</b><span class="m">${s.idx===near?'pick':s.stage?(SHORT[s.stage]||esc(s.stage)):''}</span></div>
-   <div class="m num">${test&&p?(am&&ab!=null?(fl?'fall ':'area ')+(ab>0?'+':'')+(+ab).toFixed(1)+' ms':'dip '+pct(p.dip)):'&nbsp;'}</div>
+   <div class="m num">${test&&p?(am&&ab!=null?(fl?'fall ':'area ')+(ab>0?'+':'')+(+ab).toFixed(1)+' ms':bd!=null?'dip '+pct(bd)+' · over '+pct(bo):'dip '+pct(p.dip)):'&nbsp;'}</div>
    ${test?`<button class="add quiet" data-add="${s.idx}" aria-pressed="${inCmp(id,s.idx)}" title="Add to Compare">+</button>`:''}</div>`}).join('')}</div>
   <div class="tagrow"><label class="f" style="width:130px">Pick<input class="pick" value="${esc(m.pa_pick??'')}" placeholder="e.g. 0.045"></label>
    <label class="f" style="width:180px">Name<input class="nm" value="${esc(m.name)}"></label>
-   ${test?`<label class="f" style="width:120px">First pulse<select class="o-skip"><option value="1"${(m.analysis||{}).skip_first!==false?' selected':''}>Skip</option><option value="0"${(m.analysis||{}).skip_first===false?' selected':''}>Use</option></select></label><label class="f" style="width:130px">Mode<select class="o-mode">${(()=>{const md=(st.mode||st.pick||'edge')==='fit'?'area':(st.mode||st.pick||'edge');return['fall','area','edge'].map(x=>`<option value="${x}"${md===x?' selected':''}>${RULE[x]}</option>`).join('')})()}</select></label><button class="o-run" title="Analyse again">Re-analyse</button>`:''}
+   ${test?`<label class="f" style="width:120px">First pulse<select class="o-skip"><option value="1"${(m.analysis||{}).skip_first!==false?' selected':''}>Skip</option><option value="0"${(m.analysis||{}).skip_first===false?' selected':''}>Use</option></select></label><label class="f" style="width:130px">Mode<select class="o-mode">${(()=>{const md=(st.mode||st.pick||'edge')==='fit'?'area':(st.mode||st.pick||'edge');return['edge','fall','area'].map(x=>`<option value="${x}"${md===x?' selected':''}>${RULE[x]}</option>`).join('')})()}</select></label><button class="o-run" title="Analyse again">Re-analyse</button>`:''}
    <span class="sp"></span><button class="save">Save</button><button class="exp" title="Download run (.palc.json)">Export run</button><button class="del danger quiet">Delete run</button></div>
   <label class="f" style="margin-top:8px">Notes<textarea class="notes">${esc(m.notes)}</textarea></label>
   <details class="raw"><summary>Run settings</summary><div class="kv">${[['Nozzle',m.nozzle_temp!=null?m.nozzle_temp+' °C':'-'],['Smooth time',m.smooth_time!=null?Math.round(m.smooth_time*1000)+' ms':'-'],...Object.entries(st)].map(([k,v])=>`<span>${esc(k)} <b>${esc(v)}</b></span>`).join('')}</div></details>`;
@@ -1436,7 +1421,9 @@ function renderRun(id,box){const m=meta[id],st=m.settings||{},test=m.kind==='tes
  if(m.kind==='manual'&&m.segments.length)box.querySelector('.pa').click()}
 const openFigs=new Map();
 function drawFigs(box,m,res){openFigs.set(box,[m,res]);const q=s=>box.querySelector(s);if(!q('.f-path'))return;
- if(m.search&&m.search.steps&&m.search.steps.length)figPath(q('.f-path'),m.search,res);else figDips(q('.f-path'),res,true);figCurves(q('.f-curves'),m,res);figDips(q('.f-dips'),res);figPulse(q('.f-pulse'),m,res,q('.cap-pulse'));figArea(q('.f-area'),res);figShape(q('.f-shape'),m,res,q('.cap-shape'));figNarrow(q('.f-narrow'),res)}
+ if(m.search&&m.search.steps&&m.search.steps.length)figPath(q('.f-path'),m.search,res);else if(isArea(res))figArea(q('.f-path'),res);else figBal(q('.f-path'),res);
+ if(q('.f-bal'))figBal(q('.f-bal'),res);
+ figPulse(q('.f-pulse'),m,res,q('.cap-pulse'));figArea(q('.f-area'),res);figShape(q('.f-shape'),m,res,q('.cap-shape'));if(q('.f-narrow'))figNarrow(q('.f-narrow'),res)}
 /* PIRO-AREA: mean area balance per PA value, the line and its zero crossing */
 function figArea(cv,res){if(!cv)return;const ar=res&&areaOf(res);if(!ar||!ar.points||ar.points.length<2){emptyFig(cv,'No area data (re-analyse)');return}
  const P=ar.points,used=new Set((ar.used||[]).map(v=>+(+v).toFixed(6))),k=ar.k,e=(res.edge_result||{}).pa;

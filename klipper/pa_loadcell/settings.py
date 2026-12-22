@@ -69,7 +69,7 @@ class Settings:
     line_dir: int = 0             # klipper method: 0 = centred on the test position,
                                   # 1 / -1 = starts there, runs towards + / -
     smooth_time: float = 0.0      # 0 = the extruder's pressure_advance_smooth_time
-    mode: str = "fall"            # fall = slow-down area, area = PIRO-AREA (rise + fall), edge = PIRO-EDGE
+    mode: str = "edge"            # edge = PIRO-EDGE balanced (default), fall = slow-down area, area = PIRO-AREA (rise + fall)
     area_window: float = 0.15     # s of force summed after every speed change (area)
     max_values: int = 7           # area: most PA values one search tests
     apply: int = 0                # 1 = set the result as Klipper's PA (auto PA)
@@ -116,7 +116,7 @@ class Settings:
             smooth_time=g('smooth_time', 0., minval=0., maxval=0.1),
             mode=config.getchoice('mode', {'fall': 'fall', 'area': 'area',
                                            'edge': 'edge', 'fit': 'area'},
-                                  config.get('pick', 'fall')),
+                                  config.get('pick', 'edge')),
             area_window=g('area_window', AREA_WINDOW, minval=0.05, maxval=0.5),
             max_values=config.getint('max_values', 7, minval=3,
                                      maxval=SEARCH_MAX_TRAINS),
@@ -227,10 +227,8 @@ class Settings:
         return slow + self.cycles * (fast + slow)      # lead-in + pulses
 
     def max_trains(self):
-        """Most PA values one test can measure: area MAX_VALUES (PA 0 once),
-        edge SEARCH_MAX_TRAINS."""
-        return self.max_values if self.mode in ('area', 'fall') \
-            else SEARCH_MAX_TRAINS
+        """Most PA values one test can measure: MAX_VALUES (PA 0 once)."""
+        return self.max_values
 
     def filament_mm(self, area, trains=None):
         return self.per_pa_mm(area) * (trains or self.max_trains()) + \
