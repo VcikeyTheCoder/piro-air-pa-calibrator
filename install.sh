@@ -333,10 +333,11 @@ OBSOLETE = ('sweeps', 'extrude_len', 'slow_speed', 'fast_speed', 'settle', 'warm
 OLD_DEFAULTS = {'cycles': ('3', '4', '6'), 'prime_steady': ('0',), 'fast_flow': ('19.24',), 'fast_time': ('0.25',),
                 'slow_flow': ('1.92',), 'prime_length': ('40',), 'prime_flow': ('5',),
                 'prime_rest': ('0',), 'rest_time': ('0',), 'pa_max': ('0.08',),
-                'method': ('klipper',), 'mode': ('fit', 'area')}
-# 'mode: area' was the default only with the old comment: a value you chose
-# later (Settings writes the new comment) is never changed again
-ONLY_WITH = {'mode': ('algorithm judging the force curve', '')}
+                'method': ('klipper',), 'mode': ('fit', 'area', 'fall')}
+# an old default 'mode' only with its old comment: 'area' (before fall) and
+# 'fall' (before PIRO-EDGE balanced, v0.9.1)
+ONLY_WITH = {'mode': {'area': 'algorithm judging the force curve',
+                      'fall': 'fall = slow-down area is 0, area = PIRO-AREA'}}
 key = lambda l: (re.match(r'^([a-z_]+)\s*:', l) or [None, None])[1]
 RENAMED = {'pa_method': 'method', 'pick': 'mode'}   # older option names
 for i, l in enumerate(lines):
@@ -357,8 +358,8 @@ for k, olds in OLD_DEFAULTS.items():              # untouched old default -> new
     for i, l in enumerate(lines):
         m = re.match(r'^%s\s*:\s*([^\s#]+)' % k, l)
         if key(l) == k and m and m.group(1) in olds and k in newl and newl[k] != l:
-            if k in ONLY_WITH and m.group(1) == 'area' and \
-                    ONLY_WITH[k][0] not in l:
+            if k in ONLY_WITH and m.group(1) in ONLY_WITH[k] and \
+                    ONLY_WITH[k][m.group(1)] not in l:
                 continue
             lines[i] = newl[k]; moved.append(k)
 add = [newl[k] for k in newl if k not in have]
@@ -395,12 +396,13 @@ if [ -f "$AUTO" ]; then
   if cmp -s "$AUTO" "$REPO/klipper/pa_auto.cfg"; then
     echo "    up to date"
   else
-    # the old default rule (area) moves to the new default (fall); a mode
-    # you changed to edge stays
-    if grep -qE '^variable_mode:[[:space:]]*"area"[[:space:]]*# area = PIRO-AREA, edge = PIRO-EDGE' "$AUTO"; then
+    # an untouched earlier default mode (its old comment) -> edge, the default
+    # since v0.9.1 (PIRO-EDGE balanced). A mode you changed yourself stays
+    NEWMODE='variable_mode: "edge"           # edge = PIRO-EDGE balanced (default), fall = slow-down area, area = PIRO-AREA'
+    if grep -qE '^variable_mode:[[:space:]]*"(area"[[:space:]]*# area = PIRO-AREA, edge = PIRO-EDGE|fall"[[:space:]]*# fall = slow-down area \(default\))' "$AUTO"; then
       backup_cfg "$AUTO"
-      sed -i -E 's/^variable_mode:[[:space:]]*"area"[[:space:]]*# area = PIRO-AREA, edge = PIRO-EDGE.*/variable_mode: "fall"           # fall = slow-down area (default), area = PIRO-AREA, edge = PIRO-EDGE/' "$AUTO"
-      echo "    mode area -> fall in your $AUTO (backup in $BACKUP_DIR)"
+      sed -i -E "s/^variable_mode:[[:space:]]*\"(area\"[[:space:]]*# area = PIRO-AREA, edge = PIRO-EDGE|fall\"[[:space:]]*# fall = slow-down area \\(default\\)).*/$NEWMODE/" "$AUTO"
+      echo "    mode -> edge (PIRO-EDGE balanced) in your $AUTO (backup in $BACKUP_DIR)"
     fi
     echo "    kept your $AUTO (the latest version is $REPO/klipper/pa_auto.cfg)"
   fi

@@ -184,33 +184,16 @@ def _detrended_sigma(t, f, a, b):
 
 
 # ---------------------------------------------------------------------
-# PIRO-EDGE: one score per PA value, one answer per run.
-#
 # Per PA value (edge_score), for every pulse except the first:
 #   * a straight baseline from the slow level before the pulse to the slow
 #     level after it (cancels slow load cell drift; idea from OznLab sensor,
 #     github.com/ozancs/oznlab-sensor)
-#   * slow-down edge: (force - baseline) / step after the slow-down.
-#     Too much PA pushes the force below the line: the DIP (deepest 40 ms
-#     mean of the median curve, negative = below the line)
-#   * speed-up edge: (force - fast level) / step after the speed-up.
-#     Too much PA pushes the force above the fast level: the OVERSHOOT
-#   * median of the pulses (one bad pulse cannot move it), its standard
-#     error from the pulse-to-pulse spread, and a noise limit
-#
-# Per run (piro_pick):
-#   1. PA values measured more than once are pooled (more pulses)
-#   2. slow-down edge: going up in PA, the first value whose dip is beyond
-#      its limit (and the next one too) is "too much"; a weighted straight
-#      line through the dips just above that point gives the exact PA where
-#      the dip reaches 0. This is the answer.
-#   3. speed-up edge: the same on the overshoot, as an independent check.
-#      If both edges agree they are averaged (weighted by how sure each one
-#      is); if they disagree the slow-down edge is kept and a warning shown
-#   4. PA +- uncertainty and a grade (good / fair / poor) with reasons.
+#   * slow-down: (force - baseline) / step, its deepest 40 ms mean (dip,
+#     negative = below the line), speed-up: the same against the fast level
+#     (overshoot). Shown on the page (pulse figures, thumbnails)
+#   * bal: the PIRO-EDGE values of every pulse (balance_pulses, below)
+#   * area: the PIRO-AREA values of every pulse (pulse_area, below)
 WIN = 0.04              # s, moving mean used for the dip / overshoot
-SE_FLOOR = 0.008        # smallest standard error trusted for one point
-SLOPE_PRIOR = 10.0      # dip change per 1.0 PA beyond the answer (both runs)
 
 
 def _movmean(c, n, fn):
@@ -315,18 +298,14 @@ def edge_score(t, f, markers, smooth=0.04, skip_first=True, area_window=None):
     ar = pulse_area(t, f, markers, skip_first, area_window or AREA_WINDOW)
     if ar:
         out['area'] = ar
+    bp = balance_pulses(t, f, markers, skip_first)
+    if bp:
+        out['bal'] = bp
     return out
 
 
 def _r(v, d=4):
     return None if v is None else round(v, d)
-
-
-def floor_from_zero(dip0):
-    """PA 0 cannot undershoot: a dip seen there is this printer's noise
-    (rule from OznLab sensor)."""
-    return 1.3 * max(0., -dip0) + 0.01 if dip0 is not None and dip0 < 0 \
-        else 0.
 
 
 def pool(segments):
@@ -381,90 +360,302 @@ def _line(xs, ys, ws):
     return a, b, Sxx / det, S / det, -Sx / det, chi2
 
 
-def edge_estimate(pts, val, se_key, sign, floor=0.):
-    """One edge -> where "too much PA" starts. `sign` turns the value into
-    an excess that grows with PA (dip: -1, overshoot: +1). Returns a dict
-    with k (the answer for this edge), se, the bracket and the line used."""
-    rows = [p for p in pts if p.get(val) is not None]
-    if len(rows) < 2:
-        return {'k': None, 'status': 'few', 'why': 'Not enough PA values'}
-    ex = [sign * p[val] for p in rows]
-    lim = [max(p['limit'], floor) for p in rows]
-    bad = [e > l for e, l in zip(ex, lim)]
-    first = None
-    for i, b in enumerate(bad):
-        if b and (i + 1 == len(bad) or bad[i + 1]):
-            first = i
-            break
-    if first is None:
-        return {'k': None, 'status': 'no_dip', 'k_ok': rows[-1]['pa'],
-                'why': 'No dip up to PA %.3f' % rows[-1]['pa']}
-    if first == 0:
-        return {'k': None, 'status': 'low', 'k_bad': rows[0]['pa'],
-                'why': 'Dip at the lowest PA %.3f' % rows[0]['pa']}
-    k_ok, k_bad = rows[first - 1]['pa'], rows[first]['pa']
-    gap = k_bad - k_ok
-    clean = [e for e, b, p in zip(ex, bad, rows) if not b and p['pa'] > 0]
-    target = max(0., _median(clean)) if (sign > 0 and clean) else 0.
-    # the line: the last clean value and the first (up to 3) values that
-    # are too high, all close to the corner. Values far above it are left
-    # out: there the curve bends and a straight line would miss the corner.
-    reach = k_bad + max(0.012, 2. * gap)
-    use = [i for i in range(first, len(rows)) if rows[i]['pa'] <= reach][:3]
-    if rows[first - 1]['pa'] > 0:
-        use = [first - 1] + use
-    res = {'k_ok': k_ok, 'k_bad': k_bad, 'target': round(target, 4),
-           'used': [rows[i]['pa'] for i in use], 'status': 'ok'}
-    fit = None
-    if len(use) >= 2:
-        xs = [rows[i]['pa'] for i in use]
-        ys = [ex[i] for i in use]
-        ws = [1. / max(rows[i].get(se_key) or 0.02, SE_FLOOR) ** 2
-              for i in use]
-        fit = _line(xs, ys, ws)
-        if fit and fit[1] <= 0:
-            fit = None
-    if fit:
-        a, b, va, vb, cab, chi2 = fit
-        k = (target - a) / b
-        var = (va + k * k * vb + 2 * k * cab) / (b * b)
-        dof = len(use) - 2
-        if dof > 0 and chi2 / dof > 1:
-            var *= chi2 / dof
-        se = math.sqrt(max(var, 0.))
-        res['line'] = {'a': round(sign * a, 5), 'b': round(sign * b, 4)}
-        res['method'] = 'line through %d values' % len(use)
-    else:
-        e0, e1 = ex[first - 1], ex[first]
-        k = k_ok + gap * ((target - e0) / (e1 - e0)) if e1 > e0 \
-            else 0.5 * (k_ok + k_bad)
-        se = gap / math.sqrt(12.)
-        res['method'] = 'between %.4f and %.4f' % (k_ok, k_bad)
-    lo = max(0., k_ok - gap)
-    if not lo <= k <= k_bad:
-        k = min(max(k, lo), k_bad)
-        se = max(se, gap / math.sqrt(12.))
-    se = max(se, 0.15 * gap, 0.0002)     # cannot be surer than the gap
-    res.update(k=round(k, 5), se=round(se, 5))
-    return res
+# -- PIRO-EDGE balanced (MODE=edge, the default) -----------------------
+#
+# Halfway between the fall edge and the rise edge.
+#
+# Per pulse (balance_pulses), every pulse except the first, on the force
+# smoothed with a 10 ms moving mean:
+#   * three levels (medians): H, the fast level before the slow-down; Lp, the
+#     slow level before the speed-up; Ln, the slow level at the end of the
+#     next slow leg. Step S = H - (Lp + Ln) / 2 (its sign also undoes a load
+#     cell that reads push as negative)
+#   * dip = -min(F - Ln) / S over BAL_WIN after the slow-down: + = the force
+#     dips below the slow level (too much PA), - = still above it at the end
+#     of the window (too little)
+#   * over = max(F - H) / S over BAL_WIN after the speed-up: + = it
+#     overshoots the fast level (too much PA), about 0 or below = it does not
+#   * from both: the same min / max taken on a settled stretch of equal
+#     length (end of the slow leg, end of the fast leg). Noise alone makes a
+#     min dip and a max overshoot; this takes that part away, so a noisy
+#     sensor does not move the edges low
+# Per run (edge_balanced):
+#   * fall edge: the PA where the mean dip is 0, a straight line through the
+#     values within BAL_NEAR of it (further out the dip curve bends)
+#   * rise edge: where the overshoot starts. Below it the overshoot stays
+#     flat near 0, above it it grows in a line: the knee of a flat + line fit
+#   * the result is halfway: as much too high for the slow-down as too low
+#     for the speed-up. Edges only (where a dip or an overshoot starts), so it
+#     sits below the area rules
+#   * +- : bootstrap over the pulses of every PA value (both edges together)
+BAL_SMOOTH = 0.010      # s, moving mean
+BAL_WIN = 0.15          # s looked at after each speed change
+BAL_NEAR = 0.012        # values this close to the fall edge are in its line
+BAL_OVER_MIN = 0.005    # overshoot above this (0.5 % of the step) counts
+DIP_SLOPE = 15.0        # dip per 1.0 PA near the fall edge (search prior)
+FALL_GAP = 0.006        # fall area crossing - fall edge (search prior)
+RISE_GAP = 0.004        # rise edge - fall edge (search prior)
+BOOT = 500              # bootstrap resamples (EDGE and AREA)
+EDGE_VERSION = 2        # 2 = balanced (older runs are re-scored once)
 
 
-def predict(pts, floor=0.):
-    """Where the answer probably is, from the values that dip so far: a
-    line through the lowest two dipping values, or one dip and the typical
-    slope. None when nothing dips yet."""
-    dips = [p for p in pts if p['pa'] > 0
-            and -p['dip'] > max(p['limit'], floor)]
-    if not dips:
+def balance_pulses(t, f, markers, skip_first=True, w=BAL_SMOOTH, win=BAL_WIN):
+    """One PA value -> {'dip': [...], 'over': [...]} per pulse, or None."""
+    if len(t) < 50:
         return None
-    dips.sort(key=lambda p: p['pa'])
-    if len(dips) >= 2:
-        p1, p2 = dips[0], dips[1]
-        s = (-p2['dip'] + p1['dip']) / (p2['pa'] - p1['pa'])
-        if 3. <= s <= 40.:
-            return round(p1['pa'] - (-p1['dip']) / s, 5)
-    p = dips[0]
-    return round(p['pa'] - (-p['dip']) / SLOPE_PRIOR, 5)
+    acc = [0.]
+    for x in f:
+        acc.append(acc[-1] + x)
+    h = w / 2.
+    cache = {}
+
+    def sm(i):
+        v = cache.get(i)
+        if v is None:
+            a = bisect.bisect_left(t, t[i] - h)
+            b = bisect.bisect_right(t, t[i] + h)
+            v = cache[i] = (acc[b] - acc[a]) / max(1, b - a)
+        return v
+
+    def med(a, b):
+        i, j = bisect.bisect_left(t, a), bisect.bisect_left(t, b)
+        return _median([sm(k) for k in range(i, j)]) if j - i >= 3 else None
+    fasts = sorted((m for m in markers if m.get('name') == 'fast'),
+                   key=lambda m: m['t0'])
+    slows = sorted((m for m in markers if m.get('name') == 'slow'),
+                   key=lambda m: m['t0'])
+    rows = []
+    for k, m in enumerate(fasts):
+        if skip_first and k == 0:
+            continue
+        tu, td = m['t0'], m['t1']
+        ns = [x for x in slows if abs(x['t0'] - td) < 0.03]
+        if not ns or td - tu < 0.25 or ns[0]['t1'] - td < 0.3:
+            continue
+        H = med(td - 0.2, td - 0.02)
+        Lp = med(tu - 0.25, tu - 0.02)
+        Ln = med(ns[0]['t1'] - 0.25, ns[0]['t1'] - 0.02)
+        if None in (H, Lp, Ln):
+            continue
+        st = H - 0.5 * (Lp + Ln)
+        i, j = bisect.bisect_left(t, td), bisect.bisect_left(t, td + win)
+        i2, j2 = bisect.bisect_left(t, tu), bisect.bisect_left(t, tu + win)
+        # the same min / max on a settled stretch of equal length (end of
+        # the slow leg, end of the fast leg): what noise alone gives
+        te = ns[0]['t1'] - 0.02
+        n1, n2 = bisect.bisect_left(t, te - win), bisect.bisect_left(t, te)
+        f1, f2 = bisect.bisect_left(t, td - 0.02 - win), \
+            bisect.bisect_left(t, td - 0.02)
+        if abs(st) < 1e-9 or min(j - i, j2 - i2, n2 - n1, f2 - f1) < 10:
+            continue
+        nd = -min((sm(x) - Ln) / st for x in range(n1, n2))
+        no = max((sm(x) - H) / st for x in range(f1, f2))
+        rows.append((st, -min((sm(x) - Ln) / st for x in range(i, j)) - nd,
+                     max((sm(x) - H) / st for x in range(i2, j2)) - no))
+    if len(rows) < 2:
+        return None
+    sg = 1. if _median([r[0] for r in rows]) > 0 else -1.
+    rows = [r for r in rows if r[0] * sg > 0]       # steps the wrong way: noise
+    if len(rows) < 2:
+        return None
+    return {'dip': [round(r[1], 4) for r in rows],
+            'over': [round(r[2], 4) for r in rows]}
+
+
+def _bal_by(segments):
+    """PA -> ([dips], [overs]) of every pulse; repeats are pooled."""
+    by = {}
+    for g in segments:
+        b = (g.get('piro') or {}).get('bal')
+        if b and not g.get('partial') and g.get('pa') is not None:
+            e = by.setdefault(round(g['pa'], 6), ([], []))
+            e[0].extend(b['dip'])
+            e[1].extend(b['over'])
+    return by
+
+
+def fall_edge(P, D, guess=None):
+    """PA where the mean dip D is 0 -> (k, a, b, used PAs) or None. Needs a
+    clean value (dip < 0) and a dipping one (dip > 0)."""
+    pos = [(p, d) for p, d in zip(P, D) if p > 0]
+    if len(pos) < 2 or not min(d for _, d in pos) < 0 < max(d for _, d in pos):
+        return None
+    k = guess if guess is not None else min(pos, key=lambda x: abs(x[1]))[0]
+    fit = use = None
+    for _ in range(8):
+        use = [(p, d) for p, d in pos if abs(p - k) <= BAL_NEAR + 1e-9]
+        if len(use) < 2 or max(p for p, _ in use) - min(p for p, _ in use) <= 0:
+            return None
+        fit = _line([p for p, _ in use], [d for _, d in use], [1.] * len(use))
+        if not fit or fit[1] <= 0:
+            return None
+        k2 = -fit[0] / fit[1]
+        done = abs(k2 - k) < 1e-7
+        k = k2
+        if done:
+            break
+    return k, fit[0], fit[1], [p for p, _ in use]
+
+
+def rise_edge(P, O):
+    """Where the overshoot O starts: knee of a flat + line fit ->
+    (k, slope, flat level) or None. Needs a value at or below the knee and
+    two values that overshoot."""
+    pts = [(p, o) for p, o in zip(P, O) if p > 0]
+    if sum(1 for _, o in pts if o > BAL_OVER_MIN) < 2 or \
+            not any(o <= BAL_OVER_MIN for _, o in pts):
+        return None
+    xs = [p for p, _ in pts]
+
+    def sse(k0):
+        lo = [o for p, o in pts if p <= k0]
+        hi = [(p - k0, o) for p, o in pts if p > k0]
+        if not lo or len(hi) < 2:
+            return None
+        c = sum(lo) / len(lo)
+        hh = sum(x * x for x, _ in hi)
+        b = sum(x * (o - c) for x, o in hi) / hh if hh > 0 else 0.
+        if b <= 0:
+            return None
+        e = sum((o - c) ** 2 for o in lo) + \
+            sum((o - c - b * x) ** 2 for x, o in hi)
+        return e, b, c
+    best = None
+    k0, top = min(xs), max(xs)
+    while k0 < top:
+        r = sse(k0)
+        if r and (best is None or r[0] < best[0]):
+            best = (r[0], k0, r[1], r[2])
+        k0 += 0.0002
+    if best is None:
+        return None
+    for i in range(-10, 11):                # finer around the best
+        x = best[1] + i * 0.00002
+        r = sse(x)
+        if r and r[0] < best[0]:
+            best = (r[0], x, r[1], r[2])
+    return best[1], best[2], best[3]
+
+
+def _bal_means(by, pas, draw=None):
+    D, O = [], []
+    for p in pas:
+        d, o = by[p]
+        if draw is not None:
+            idx = [draw.randrange(len(d)) for _ in d]
+            d = [d[i] for i in idx]
+            o = [o[i] for i in idx]
+        D.append(sum(d) / len(d))
+        O.append(sum(o) / len(o))
+    return D, O
+
+
+def edge_targets(segments):
+    """For the search: (fall edge, rise edge) so far, each None when it
+    cannot be placed yet, and the per PA means."""
+    by = _bal_by(segments)
+    pas = sorted(by)
+    D, O = _bal_means(by, pas)
+    fe = fall_edge(pas, D)
+    re_ = rise_edge(pas, O)
+    return (fe[0] if fe else None, re_[0] if re_ else None,
+            {p: (d, o) for p, d, o in zip(pas, D, O)})
+
+
+def edge_balanced(segments, boot=BOOT):
+    """PIRO-EDGE balanced over everything measured -> dict with pa, unc,
+    grade, why, warnings, the two edges and the points."""
+    by = _bal_by(segments)
+    pas = sorted(by)
+    D, O = _bal_means(by, pas)
+    out = {'method': 'PIRO-EDGE', 'rule': 'edge', 'pa': None, 'unc': None,
+           'grade': None, 'warnings': [], 'fall': {}, 'rise': {},
+           'points': [{'pa': p, 'dip': round(d, 4), 'over': round(o, 4),
+                       'dip_se': _r(_se(by[p][0])), 'over_se': _r(_se(by[p][1])),
+                       'n': len(by[p][0])}
+                      for p, d, o in zip(pas, D, O)]}
+    if len([p for p in pas if p > 0]) < 2:
+        out['why'] = 'Not enough PA values'
+        return out
+    fe = fall_edge(pas, D)
+    re_ = rise_edge(pas, O)
+    if fe:
+        out['fall'] = {'k': round(fe[0], 5), 'line': {'a': round(fe[1], 5),
+                       'b': round(fe[2], 4)}, 'used': fe[3]}
+    else:
+        out['fall']['why'] = ('No dip up to PA %.3f' % max(pas)
+                              if max(D) <= 0 else
+                              'No clean value below the dip' if min(
+                                  d for p, d in zip(pas, D) if p > 0) >= 0
+                              else 'No straight dip line')
+    if re_:
+        out['rise'] = {'k': round(re_[0], 5), 'slope': round(re_[1], 3),
+                       'level': round(re_[2], 4)}
+    else:
+        out['rise']['why'] = ('Fewer than 2 values overshoot'
+                              if sum(1 for o in O if o > BAL_OVER_MIN) < 2
+                              else 'No value below the overshoot')
+    if not fe and not re_:
+        out['why'] = out['fall']['why']
+        return out
+    W = out['warnings']
+    # +-: draw the pulses of every value again, both edges from the same draw
+    rng = random.Random(1)
+    F, R, B = [], [], []
+    for _ in range(max(0, boot)):
+        d, o = _bal_means(by, pas, rng)
+        a = fall_edge(pas, d, fe[0]) if fe else None
+        c = rise_edge(pas, o) if re_ else None
+        if a:
+            F.append(a[0])
+        if c:
+            R.append(c[0])
+        if a and c:
+            B.append(0.5 * (a[0] + c[0]))
+    sd = lambda v: math.sqrt(sum((x - sum(v) / len(v)) ** 2 for x in v)
+                             / (len(v) - 1)) if len(v) > 10 else None
+    if fe:
+        out['fall']['se'] = _r(sd(F), 5)
+    if re_:
+        out['rise']['se'] = _r(sd(R), 5)
+    if fe and re_:
+        k = 0.5 * (fe[0] + re_[0])
+        se = sd(B)
+        why = ('Halfway between the fall edge %.4f and the rise edge %.4f'
+               % (fe[0], re_[0]))
+        if re_[0] < fe[0] - 0.003:
+            W.append('Overshoot starts below the dip (rise edge %.4f, fall '
+                     'edge %.4f)' % (re_[0], fe[0]))
+    elif fe:
+        k, se = fe[0], sd(F)
+        why = 'Fall edge %.4f (no rise edge: %s)' % (k, out['rise']['why'])
+        W.append('Rise edge not found: the result is the fall edge. Raise '
+                 'PA_MAX or test higher values')
+    else:
+        k, se = re_[0], sd(R)
+        why = 'Rise edge %.4f (no fall edge: %s)' % (k, out['fall']['why'])
+        W.append('Fall edge not found: the result is the rise edge')
+    if se is None:
+        se = 0.002
+    se = max(se, 0.0002)
+    if fe and not any(d < 0 for p, d in zip(pas, D)
+                      if p > 0 and abs(p - fe[0]) <= BAL_NEAR):
+        W.append('No clean value near the fall edge; line extended')
+    pts = [p for p in pool(segments) if abs(p['pa'] - k) <= 0.02]
+    snr = [p['snr'] for p in pts if p.get('snr')]
+    if snr and min(snr) < 15:
+        W.append('Weak signal (SNR %.0f). Raise fast_flow or cycles'
+                 % min(snr))
+    dr = [abs(p['drift']) for p in pts]
+    if dr and max(dr) > 0.15:
+        W.append('Baseline drift %.0f%% of step. Check load cell mounting'
+                 % (100 * max(dr)))
+    lvl = 0 if se <= max(0.0015, 0.04 * k) else \
+        1 if se <= max(0.003, 0.08 * k) else 2
+    lvl = min(2, lvl + len(grading(W)))
+    out.update(pa=round(k, 4), unc=round(se, 4),
+               grade=('good', 'fair', 'poor')[lvl], why=why)
+    return out
 
 
 # -- PIRO-AREA: the PA where the gap and the overshoot have the same area --
@@ -490,7 +681,6 @@ def predict(pts, floor=0.):
 AREA_WINDOW = 0.15      # s summed after every speed change
 AREA_BIN = 0.006        # s, bins of the overlaid pulse shape (page graph)
 AREA_NEAR = 0.015       # values this close to the answer count as "beside it"
-BOOT = 500              # bootstrap resamples
 
 
 def _median_between(t, f, a, b):
@@ -805,7 +995,8 @@ def piro_area(segments, boot=BOOT, part='both'):
 RULES = ('fall', 'area', 'edge')
 # warnings shown with the result that do not lower its grade
 NOTE_ONLY = ('Pressure still rising at PA 0',
-             'Speed-up and slow-down areas disagree')
+             'Speed-up and slow-down areas disagree',
+             'Overshoot starts below the dip')
 
 
 def grading(warnings):
@@ -814,14 +1005,14 @@ def grading(warnings):
 RULE_NAME = {'fall': 'PIRO-FALL', 'area': 'PIRO-AREA', 'edge': 'PIRO-EDGE'}
 
 
-def run_result(segments, mode='fall', boot=BOOT):
-    """The run's answer from one rule: fall (default, the slow-down area
-    alone), area (PIRO-AREA, rise + fall) or edge (PIRO-EDGE). All three are
+def run_result(segments, mode='edge', boot=BOOT):
+    """The run's answer from one rule: edge (default, PIRO-EDGE balanced),
+    fall (the slow-down area alone) or area (PIRO-AREA, rise + fall). All three are
     always computed and kept ('area_fall', 'area', 'edge_result') so the page
     can compare them; the result comes from the chosen rule only. `boot`:
     bootstrap draws (fewer while a test is still running)."""
     mode = 'area' if mode == 'fit' else mode
-    out = piro_pick(segments)
+    out = edge_balanced(segments, boot)
     both = piro_area(segments, boot)
     fall = piro_area(segments, boot, 'fall')
     out['area'], out['area_fall'] = both, fall
@@ -846,76 +1037,4 @@ def run_result(segments, mode='fall', boot=BOOT):
                why='%s crosses 0 at %.4f (line through %d PA values)'
                % ('Slow-down area' if mode == 'fall' else 'Area balance', k,
                   len(ar['used'])))
-    return out
-
-
-def piro_pick(segments, smooth=None):
-    """PIRO-EDGE: the highest PA without a dip after the slow-down, as
-    measured (`smooth` is accepted for older callers and ignored). Dict
-    with pa, unc, grade, why, warnings, edges and the points used."""
-    pts = pool(segments)
-    out = {'method': 'PIRO-EDGE', 'pa': None, 'unc': None, 'grade': None,
-           'points': [{k: p[k] for k in ('pa', 'idx', 'times', 'n', 'dip',
-                                         'dip_se', 'limit', 'over',
-                                         'over_se', 'snr', 'drift')}
-                      for p in pts],
-           'warnings': []}
-    if len(pts) < 2:
-        out['why'] = 'Not enough PA values'
-        return out
-    zero = [p for p in pts if p['pa'] == 0.]
-    floor = floor_from_zero(zero[0]['dip']) if zero else 0.
-    out['floor'] = round(floor, 4)
-    fe = edge_estimate(pts, 'dip', 'dip_se', -1, floor)
-    re_ = edge_estimate(pts, 'over', 'over_se', 1)
-    out['fall'], out['rise'] = fe, re_
-    out['prediction'] = predict(pts, floor)
-    W = out['warnings']
-    if fe.get('k') is None:
-        out['why'] = {'no_dip': 'No dip up to PA %.3f'
-                                % fe.get('k_ok', 0),
-                      'low': 'Dip at the lowest PA',
-                      }.get(fe.get('status'), fe.get('why', ''))
-        return out
-    k, se = fe['k'], fe['se']
-    # the speed-up edge is a check, not part of the number: on real runs
-    # its overshoot starts at a higher PA than the slow-down dip, so
-    # averaging the two would push the answer too high
-    if re_.get('k') is not None:
-        d = re_['k'] - k
-        sc = math.sqrt(se ** 2 + re_['se'] ** 2)
-        out['check'] = 'agrees' if abs(d) <= 2. * sc else \
-            'higher' if d > 0 else 'lower'
-        if out['check'] == 'lower':
-            se = max(se, -d / 2.)
-            W.append('Rise edge %.4f below the fall edge. Check pulse settings'
-                     % re_['k'])
-    else:
-        out['check'] = 'none'
-    near = [p for p in pts if fe['k_ok'] <= p['pa'] <= fe['k_bad'] + 0.02]
-    snr = [p['snr'] for p in near if p.get('snr')]
-    if snr and min(snr) < 15:
-        W.append('Weak signal (SNR %.0f). Raise fast_flow or cycles'
-                 % min(snr))
-    dr = [abs(p['drift']) for p in near]
-    if dr and max(dr) > 0.15:
-        W.append('Baseline drift %.0f%% of step. Check load cell mounting'
-                 % (100 * max(dr)))
-    sp = [p for p in pts if p.get('spread', 1) > 1.35 and p['pa'] > 0] \
-        if False else []
-    if len(fe.get('used', [])) < 2:
-        W.append('One value above the edge; fit not verified')
-    if fe['k_bad'] - fe['k_ok'] > max(0.02, 0.5 * k):
-        W.append('Gap between clean %.3f and dip %.3f'
-                 % (fe['k_ok'], fe['k_bad']))
-    lvl = 0 if se <= max(0.0015, 0.04 * k) else \
-        1 if se <= max(0.003, 0.08 * k) else 2
-    lvl = min(2, lvl + len(grading(W)))
-    # no smooth time conversion: the value is reported as measured
-    out.update(pa=round(k, 4), unc=round(se, 4),
-               grade=('good', 'fair', 'poor')[lvl])
-    out['why'] = ('Edge between %.4f and %.4f; %s gives %.4f%s'
-                  % (fe['k_ok'], fe['k_bad'], fe['method'], fe['k'],
-                     (', rise edge %.4f' % re_['k'])
-                     if re_.get('k') is not None else ''))
     return out

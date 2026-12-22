@@ -68,7 +68,9 @@ def test_eddy_alone_flips_sign_and_finds_pa():
     res = m['analysis']['result']
     assert m['status'] == 'complete', m.get('error')
     assert m['sensor'] == 'eddy' and m['unit'] == 'Hz', (m['sensor'], m['unit'])
-    assert res['method'] == 'PIRO-FALL' and abs(res['pa'] - 0.049) < 0.004, res['pa']
+    # flipped Eddy readings give the same answers as the load cell
+    assert res['method'] == 'PIRO-EDGE' and 0.038 < res['pa'] < 0.05, res['pa']
+    assert abs(res['fall_result']['pa'] - 0.049) < 0.004, res['fall_result']
     assert any('sign flipped' in x for x in g.out), g.out
     assert bus.main.sign == -1
     st = json.load(open(os.path.join(store.root, 'sensor_state.json')))

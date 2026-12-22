@@ -144,7 +144,8 @@ def build(data=None, kalico=False):
 
 def seed_history(p, plug):
     """Finished PIRO-EDGE tests (different filaments, one that fails) so
-    History has data; optionally real recorded runs (REAL_RUNS)."""
+    History has data; optionally real recorded runs (REAL_RUNS) and exported
+    run files (IMPORT_RUNS)."""
     import shutil
     real = os.environ.get('REAL_RUNS')
     if real and os.path.isdir(real):
@@ -152,6 +153,9 @@ def seed_history(p, plug):
             if re.fullmatch(r'run_\d+', n):
                 shutil.copytree(os.path.join(real, n),
                                 os.path.join(plug.store.root, n))
+    for fn in filter(None, os.environ.get('IMPORT_RUNS', '').split(',')):
+        import json                     # exported runs (.palc.json), comma separated
+        plug.store.import_run(json.load(open(fn)))
     g = p.objs['gcode']
     lc = p.objs['load_cell_probe']
     for fil, tau in (('PLA grey', 0.045), ('PETG black', 0.07)):

@@ -21,26 +21,28 @@ too) are lifted while a train is queued, with no XY motion, and put back
 right after; the motor only sees the smoothed motion.
 Markers sit at the middle of each ramp, as with the klipper method.
 
-Search (_search), MODE=fall (default) and MODE=area (same search; fall
-judges by the slow-down area alone, area by rise + fall):
-  1. PA 0: reference
-  2. PA_MAX, then +UPPER_STEP until the area balance is above 0; still
-     below 0 at PA_LIMIT -> the test fails
-  3. the crossing of the area line so far, then values beside it on the
+Search (_search). PA 0 once (PRIME_STEADY fills an empty nozzle first),
+then by MODE. MAX_VALUES (7) caps every mode.
+MODE=edge (default, PIRO-EDGE balanced; analysis.edge_balanced):
+  1. PA_MAX, then +UPPER_STEP until the force dips after the slow-down and
+     overshoots after the speed-up; not at PA_LIMIT -> the test fails
+  2. estimates of the two edges: the fall edge from the dip line (before
+     there is one: one dipping value stepped back along DIP_SLOPE, or the
+     fall area crossing less FALL_GAP), the rise edge from the overshoot
+     knee (before there is one: the fall edge + RISE_GAP)
+  3. values beside them, the most needed first: one dipping and one clean
+     value near the fall edge, two values that overshoot above the rise
+     edge, a second clean and dipping value, one flat value below the rise
+     edge. Never closer than 0.003 to a tested value. Stops when nothing is
+     missing or MAX_VALUES are tested
+MODE=fall and MODE=area (fall judges by the slow-down area alone, area by
+rise + fall):
+  1. PA_MAX, then +UPPER_STEP until the area balance is above 0
+  2. the crossing of the area line so far, then values beside it on the
      side that has fewer (higher one first): the first about 0.004 from it,
      the second about 0.010, never closer than 0.003 to a tested value,
-     until 2 values sit within 0.015 on each side or MAX_VALUES are tested.
-     PA 0 is measured once (PRIME_STEADY fills an empty nozzle first)
-  4. the answer: analysis.run_result over everything measured
-MODE=edge:
-  1. PA 0: reference (noise floor, pressure step size)
-  2. upper limit: PA_MAX, then +UPPER_STEP until the force dips after the
-     slow-down; no dip at PA_LIMIT -> the test fails
-  3. prediction from how deep the dips are, then values just above and
-     just below it (higher one first: a mixed order spreads slow drift)
-  4. two values inside the remaining gap, one more above it if the line
-     needs it, and a second measurement of values close to their limit
-  5. the answer: analysis.piro_pick over everything measured
+     until 2 values sit within 0.015 on each side or MAX_VALUES are tested
+The answer: analysis.run_result over everything measured.
 
 METHOD=klipper: Klipper's own PA acts on a real line. The nozzle
 runs back and forth on a short line along MOVE_AXIS with a constant amount
@@ -66,7 +68,6 @@ from dataclasses import asdict
 from .errors import PAError
 from . import analysis
 from . import firmware
-from .settings import SEARCH_MAX_TRAINS, SEARCH_TYPICAL
 
 DEFAULT_AREA = math.pi * 0.875 ** 2      # 1.75 mm filament
 AREA_OFFSETS = (0.004, 0.010, 0.007, 0.013, 0.015)   # from the estimate
@@ -143,10 +144,6 @@ class _Cancelled(Exception):
 
 
 class _Budget(Exception):
-    pass
-
-
-class _Done(Exception):
     pass
 
 
@@ -1036,169 +1033,168 @@ class PATestRunner:
                               "%.1fx the still noise. Results may be less "
                               "certain" % (moving / still))
 
-    # -- PIRO-EDGE adaptive search -------------------------------------
+    # -- the adaptive search ------------------------------------------
     def _search(self, ctx, gcmd):
         col, s, area, sm, ln = ctx
         steps, segs = [], []
         self.search = {'steps': steps, 'result': None}
-        area_mode = s.mode in ('area', 'fall')
-        typical = s.max_values if area_mode else SEARCH_TYPICAL
+        edge = s.mode == 'edge'
         snap = lambda x: max(0.0005, round(x * 2000.) / 2000.)
-        st = {'floor': 0.}
 
         def say(text):
             self.note = text
             gcmd.respond_info("PIRO-EDGE: " + text)
 
-        def point(k):
-            return [p for p in analysis.pool(segs)
-                    if abs(p['pa'] - k) < 1e-6][0]
+        def balance(k):
+            """Mean area balance (ms) of all pulses at PA k (fall and edge:
+            the slow-down area alone), or None."""
+            v = [(r + d if s.mode == 'area' else d)
+                 for g in segs if abs(g['pa'] - k) < 1e-6
+                 for r, d in ((g['piro'] or {}).get('area') or {})
+                 .get('pulses', [])]
+            return round(sum(v) / len(v), 2) if v else None
 
-        def too_high(p):
-            return p['pa'] > 0 and -p['dip'] > max(p['limit'], st['floor'])
+        def bal(k):
+            """Mean (dip, overshoot) of all pulses at PA k (PIRO-EDGE)."""
+            d = [x for g in segs if abs(g['pa'] - k) < 1e-6
+                 for x in ((g['piro'] or {}).get('bal') or {}).get('dip', [])]
+            o = [x for g in segs if abs(g['pa'] - k) < 1e-6
+                 for x in ((g['piro'] or {}).get('bal') or {}).get('over', [])]
+            return (sum(d) / len(d) if d else None,
+                    sum(o) / len(o) if o else None)
 
-        def measure(k, stage, repeat=False, pred=None):
+        def measure(k, stage, pred=None):
             if self.cancel_flag:
                 raise _Cancelled()
-            if len(segs) >= SEARCH_MAX_TRAINS:
-                raise _Budget()
             k = round(k, 5)
-            idx, sc = self._measure(ctx, k, stage, repeat)
+            if all(abs(g['pa'] - k) > 1e-6 for g in segs) and \
+                    len({round(g['pa'], 6) for g in segs}) >= s.max_values:
+                raise _Budget()
+            idx, sc = self._measure(ctx, k, stage, False)
             if sc is None:
                 if self.cancel_flag:
                     raise _Cancelled()
                 raise PAError("No pressure step at PA %.4f. Check filament "
                               "and nozzle temperature" % k)
             segs.append({'idx': idx, 'pa': k, 'piro': sc, 'stage': stage})
-            p = point(k)
-            lim = max(p['limit'], st['floor'])
-            dips = too_high(p)
-            bal = balance(k)
+            b = balance(k)
+            d, o = bal(k)
             steps.append({'pa': k, 'stage': stage, 'idx': idx,
-                          'dip': p['dip'], 'limit': round(lim, 4),
-                          'balance': bal,
-                          'verdict': ('over' if (bal or 0) > 0 else 'under')
-                          if area_mode else ('dips' if dips else 'ok'),
+                          'dip': None if d is None else round(d, 4),
+                          'over': None if o is None else round(o, 4),
+                          'balance': b,
+                          'verdict': ('dips' if (d or 0) > 0 else 'ok')
+                          if edge else ('over' if (b or 0) > 0 else 'under'),
                           'prediction': pred})
-            if area_mode:
+            if edge:
+                say("PA %.4f %s: dip %s, overshoot %s"
+                    % (k, stage, "-" if d is None else "%+.1f%%" % (100 * d),
+                       "-" if o is None else "%+.1f%%" % (100 * o)))
+            else:
                 say("PA %.4f %s: %s %s"
                     % (k, stage, 'fall area' if s.mode == 'fall' else 'area',
-                       "-" if bal is None else "%+.1f ms" % bal))
-            else:
-                say("PA %.4f %s: %s (dip %+.0f%%, limit %.0f%%)"
-                    % (k, stage, "too high" if dips else "no dip",
-                       100. * p['dip'], 100. * lim))
-            self.progress = min(0.95, len(segs) / float(typical + 1))
-            return dips
+                       "-" if b is None else "%+.1f ms" % b))
+            self.progress = min(0.95, len(segs) / float(s.max_values + 1))
 
-        def balance(k):
-            """Mean area balance (ms) of all pulses at PA k (fall: the
-            slow-down area alone), or None."""
-            v = [(d if s.mode == 'fall' else r + d)
-                 for g in segs if abs(g['pa'] - k) < 1e-6
-                 for r, d in ((g['piro'] or {}).get('area') or {})
-                 .get('pulses', [])]
-            return round(sum(v) / len(v), 2) if v else None
-
-        def bracket():
-            pts = analysis.pool(segs)
-            bad = [p['pa'] for p in pts if too_high(p)]
-            k_bad = min(bad) if bad else None
-            ok = [p['pa'] for p in pts if not too_high(p)
-                  and (k_bad is None or p['pa'] < k_bad)]
-            return (max(ok) if ok else 0.), k_bad, pts
-
-        def tested(x):
-            return any(abs(x - g['pa']) < 0.0012 for g in segs)
         try:
-            # 1. reference (area: once, prime_steady fills the nozzle;
-            #    edge: repeated while the step is not settled, it sets the floor)
-            for attempt in range(1 if area_mode else 3):
-                say("reference PA 0%s" % (" (repeat)" if attempt else ""))
-                measure(0., 'reference', attempt > 0)
-                if segs[-1]['piro']['spread'] <= 1.35:
-                    break
-                say("pressure step not settled, repeating reference")
-            st['floor'] = analysis.floor_from_zero(point(0.)['dip'])
-            self.search['floor'] = round(st['floor'], 4)
-            if area_mode:
-                self._area_search(s, segs, measure, balance, tested, snap, say)
-                raise _Done()
-            # 2. upper limit
-            k = s.pa_max
-            while not measure(k, 'upper'):
-                k = round(k + s.upper_step, 5)
-                if k > s.pa_limit + 1e-9:
-                    raise PAError("No dip up to PA %.3f. Check the filament "
-                                  "path or raise PA_LIMIT" % (k - s.upper_step))
-            # 3. predict and bracket (higher value first)
-            for _ in range(3):
-                k_ok, k_bad, pts = bracket()
-                pred = analysis.predict(pts, st['floor'])
-                if pred is None:
-                    pred = 0.5 * (k_ok + k_bad)
-                gap = k_bad - k_ok
-                pred = min(max(pred, k_ok + 0.15 * gap), k_bad - 0.15 * gap)
-                self.search['prediction'] = round(pred, 5)
-                if k_ok > 0 and gap <= max(0.006, 0.12 * pred):
-                    break
-                say("estimate %.4f" % pred)
-                d = max(0.004, 0.1 * pred)
-                for x in (pred + d, pred - d):
-                    x = snap(x)
-                    k_ok, k_bad, _ = bracket()
-                    if k_ok < x < k_bad and not tested(x):
-                        measure(x, 'bracket', pred=round(pred, 5))
-            # 4. refine inside the gap (upper third first), make sure the
-            #    line has two values above the corner, re-measure close calls
-            k_ok, k_bad, _ = bracket()
-            gap = k_bad - k_ok
-            if gap > 0.003:
-                for x in (k_ok + 2. * gap / 3., k_ok + gap / 3.):
-                    x = snap(x)
-                    a, b, _ = bracket()
-                    if a < x < b and not tested(x):
-                        measure(x, 'refine')
-            k_ok, k_bad, pts = bracket()
-            reach = k_bad + max(0.012, 2. * (k_bad - k_ok))
-            if sum(1 for p in pts if too_high(p) and p['pa'] <= reach) < 2:
-                x = snap(k_bad + max(0.006, k_bad - k_ok))
-                if not tested(x) and x <= s.pa_limit:
-                    measure(x, 'confirm')
-            k_ok, k_bad, pts = bracket()
-            close = [p for p in pts if p['times'] == 1 and p['pa'] > 0
-                     and k_ok - 0.01 <= p['pa'] <= k_bad + 0.012
-                     and abs(-p['dip'] - max(p['limit'], st['floor']))
-                     < 0.5 * max(p['limit'], st['floor'])]
-            close.sort(key=lambda p: abs(p['pa'] - 0.5 * (k_ok + k_bad)))
-            for p in close[:2]:
-                say("PA %.4f close to limit, repeating" % p['pa'])
-                measure(p['pa'], 'repeat', True)
-            # 5. a re-measurement can turn the last clean value into a dip:
-            #    make sure a clean value sits close below the corner
-            # (a clean value far below the corner sits on the flat part and
-            #  would pull the fitted line, and the answer, low)
-            for _ in range(3):
-                k_ok, k_bad, _ = bracket()
-                if k_ok > 0 and k_bad - k_ok <= max(0.004, 0.1 * k_bad):
-                    break
-                x = snap(k_bad - max(0.005, 0.12 * k_bad))
-                if x <= k_ok or tested(x):
-                    x = snap(0.5 * (k_ok + k_bad))
-                if x <= k_ok or tested(x):
-                    break
-                measure(x, 'confirm')
-        except _Done:
-            pass
+            # PA 0 once (PRIME_STEADY fills an empty nozzle first)
+            say("reference PA 0")
+            measure(0., 'reference')
+            if edge:
+                self._edge_search(s, segs, measure, bal, snap, say)
+            else:
+                self._area_search(s, segs, measure, balance, snap, say)
         except _Cancelled:
             return
         except _Budget:
-            say("search limit reached (%d PA values)" % SEARCH_MAX_TRAINS)
+            say("search limit reached (%d PA values)" % s.max_values)
         # the answer itself comes from the full analysis when the run is
         # finalised (in the background), see run()
         say("measuring done, analysing")
 
-    def _area_search(self, s, segs, measure, balance, tested, snap, say):
+    def _edge_search(self, s, segs, measure, bal, snap, say):
+        """MODE=edge after the reference: PA_MAX (+UPPER_STEP) until the
+        force dips after the slow-down and overshoots after the speed-up,
+        then values beside the two edges (see the top of this file)."""
+        k = s.pa_max
+        while True:
+            measure(k, 'upper')
+            d, o = bal(k)
+            if d is not None and d > 0 and o is not None \
+                    and o > analysis.BAL_OVER_MIN:
+                break
+            k = round(k + s.upper_step, 5)
+            if k > s.pa_limit + 1e-9:
+                raise PAError("No dip and overshoot up to PA %.3f. Check the "
+                              "filament path or raise PA_LIMIT"
+                              % (k - s.upper_step))
+        top, near, omin = k, analysis.BAL_NEAR, analysis.BAL_OVER_MIN
+        count = lambda: len({round(g['pa'], 6) for g in segs})
+        while count() < s.max_values:
+            fe, re_, M = analysis.edge_targets(segs)
+            pas = sorted(p for p in M if p > 0)
+            if fe is None:
+                # one dipping value: step back along the usual dip slope;
+                # none yet (only PA_MAX): the fall area crossing, less the
+                # usual gap between it and the fall edge
+                dipping = [p for p in pas if M[p][0] > 0 and p < top]
+                if dipping:
+                    p = min(dipping)
+                    fe = p - M[p][0] / analysis.DIP_SLOPE
+                else:
+                    ae = analysis.area_estimate(segs, 'fall')
+                    fe = ae - analysis.FALL_GAP if ae is not None else top / 2
+            fe = min(max(fe, 0.002), top)
+            if re_ is None:
+                re_ = fe + analysis.RISE_GAP
+            est = 0.5 * (fe + re_)
+            self.search['prediction'] = round(est, 5)
+            f_below = sum(1 for p in pas if M[p][0] < 0 and p >= fe - near)
+            f_above = sum(1 for p in pas if M[p][0] > 0 and p <= fe + near)
+            r_above = sum(1 for p in pas if M[p][1] > omin
+                          and p <= re_ + 0.02)
+            r_flat = sum(1 for p in pas if M[p][1] <= omin)
+            needs = []
+            if f_above < 1:
+                needs.append((fe, (0.004, 0.006, 0.008)))
+            if f_below < 1:
+                needs.append((fe, (-0.003, -0.005, -0.007)))
+            if r_above < 2:
+                needs.append((re_, (0.003, 0.006, 0.009) if r_above == 0
+                              else (0.007, 0.010, 0.005)))
+            if f_below < 2:
+                # not far below: there the dip flattens towards PA 0's and
+                # would pull the line (and the answer) low
+                needs.append((fe, (-0.006, -0.008, -0.005)))
+            if f_above < 2:
+                needs.append((fe, (0.008, 0.006, 0.010)))
+            if r_flat < 1:
+                needs.append((re_, (-0.004, -0.006)))
+            if not needs:
+                break
+            x = None
+            taken = [0.] + pas + [top]
+            for base, offs in needs:
+                for o in offs:
+                    c = snap(base + o)
+                    if 0 < c < top and all(abs(c - p) >= AREA_GAP - 1e-9
+                                           for p in taken):
+                        x = c
+                        break
+                if x is not None:
+                    break
+            if x is None:
+                break
+            say("estimate %.4f (fall edge %.4f, rise edge %.4f)"
+                % (est, fe, re_))
+            measure(x, 'edge', pred=round(est, 5))
+        fe, _, M = analysis.edge_targets(segs)
+        pas = sorted(p for p in M if p > 0)
+        if fe is None and pas and all(M[p][0] > 0 for p in pas):
+            raise PAError("Dip already at PA %.4f, the lowest tested. Check "
+                          "the load cell and the nozzle" % pas[0])
+
+    def _area_search(self, s, segs, measure, balance, snap, say):
         """MODE=area after the reference: PA_MAX (+UPPER_STEP) until the
         area balance is above 0, then values beside the crossing of the
         line so far (see the top of this file)."""

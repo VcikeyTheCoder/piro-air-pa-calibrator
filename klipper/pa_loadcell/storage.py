@@ -411,6 +411,7 @@ class RunStore:
             # re-analysed with another mode
             segs = meta['segments']
             a['result'] = analysis.run_result(segs, self._rule(meta), boot)
+            a['edge_v'] = analysis.EDGE_VERSION
             # sensor: both -> the other sensor's answer, for comparison
             names = []
             for e in segs:
@@ -588,13 +589,16 @@ class RunStore:
     @staticmethod
     def _needs_analysis(meta):
         """Made by an older version: no stored answer, no PIRO-AREA pulse
-        data or no fall result -> re-analysed once when opened."""
+        data, no fall result or no PIRO-EDGE balanced values -> re-analysed
+        once when opened."""
         if meta.get('kind') != 'test' or meta.get('status') == 'running' \
                 or not meta.get('segments'):
             return False
         a = meta.get('analysis') or {}
         if 'area_fall' not in (a.get('result') or {}) or \
                 a.get('boot', 500) < 500:            # quick summary only
+            return True
+        if a.get('edge_v') != analysis.EDGE_VERSION:  # before PIRO-EDGE balanced
             return True
         return any(('piro' not in e or 'area' not in e['piro'])
                    for e in meta['segments'] if not e.get('partial'))

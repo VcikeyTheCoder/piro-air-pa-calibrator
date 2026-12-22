@@ -2,9 +2,11 @@
 
 Pressure advance calibration for Klipper using the load cell on the **PIRO-AIR** toolhead (HX717, 320 Hz).
 The nozzle extrudes fast and slow pulses into the air while the load cell (or a BTT Eddy) measures the nozzle
-pressure. The result, **PIRO-FALL**, is the PA where the force settles after the slow-down with no lag and no dip
-(fall area 0), with an uncertainty and a grade. **PIRO-AREA** (rise and fall together) and **PIRO-EDGE** (the
-highest PA before the force dips) are computed on the same data and shown beside it.
+pressure. The result, **PIRO-EDGE balanced**, is the PA halfway between the *fall edge* (where the force starts to
+dip below the slow level after a slow-down) and the *rise edge* (where it starts to overshoot the fast level after a
+speed-up): as much too high for slowing down as too low for speeding up. It comes with an uncertainty and a grade.
+**PIRO-FALL** (slow-down area 0) and **PIRO-AREA** (rise and fall areas together) are computed on the same data and
+shown beside it.
 
 Tested on printers with more than 200 runs across several filaments.
 
@@ -17,9 +19,9 @@ Tested on printers with more than 200 runs across several filaments.
 
 ## Features
 
-- Adaptive search: up to 7 PA values (`max_values`) placed around the answer, about 1 to 2 minutes per filament
-- PIRO-FALL result with ± uncertainty, a *good / fair / poor* grade and a graph of how the ± narrows with every value; PIRO-AREA and PIRO-EDGE shown beside it
-- Mode and method, chosen separately: **mode** = the rule judging the curve (`fall` PIRO-FALL, default, `area` PIRO-AREA or `edge` PIRO-EDGE); **method** = how each PA value is applied (`push`, default: exactly Klipper's own PA with no XY motion, or `klipper`: Klipper's own PA on a short XY line). No conversion either way
+- Adaptive search: up to 7 PA values (`max_values`, every mode) placed beside the two edges, about 1 to 2 minutes per filament
+- PIRO-EDGE balanced result with ± uncertainty (pulse bootstrap, both edges together), a *good / fair / poor* grade and a graph of the dip and the overshoot against PA with both edges; PIRO-FALL and PIRO-AREA shown beside it
+- Mode and method, chosen separately: **mode** = the rule judging the curve (`edge` PIRO-EDGE balanced, default, `fall` PIRO-FALL or `area` PIRO-AREA); **method** = how each PA value is applied (`push`, default: exactly Klipper's own PA with no XY motion, or `klipper`: Klipper's own PA on a short XY line). No conversion either way
 - Load cell, BTT Eddy (raw Hz over I2C, `[piro_tap]` or `[pa_eddy]`) or both at once to compare them on the same pulses
 - **PIRO-TAP** (its own part, [`piro_tap/`](piro_tap)): the same Eddy as a nozzle-contact Z probe: bed mesh, Z tilt / QGL, 4-touch Z homing, MCU-side trigger in Hz, Kalico-style pullback fit for Z, ooze checks with retries, nozzle thermal expansion calibration
 - **PIRO-LC** (its own part, [`loadcell/`](loadcell)): Z homing with Klipper's own `[load_cell_probe]`: two touches (10 and 2 mm/s, 2 samples each) through Klipper's real G28 and its pullback fit, a paper test for the offset, nozzle growth predicted from the last homing temperature, and probe tests on the page (drift, repeatability, bed weak spots)
@@ -71,7 +73,7 @@ Your PIRO-LC and PIRO-TAP choices are kept, so going back to Klipper and running
 | Command | Description |
 |---|---|
 | `PA_LOADCELL_TEST` | Run the test. Parameters override `[pa_loadcell]`, e.g. `PA_LOADCELL_TEST FILAMENT="PETG black" FAST_FLOW=10` |
-| `PA_LOADCELL_TEST MODE=edge` | Judge the curve with PIRO-EDGE for this run (default `mode: fall`) |
+| `PA_LOADCELL_TEST MODE=fall` | Judge the curve with PIRO-FALL for this run (default `mode: edge`, PIRO-EDGE balanced) |
 | `PA_LOADCELL_TEST METHOD=klipper` | Apply PA on a short XY line for this run (default `method: push`) |
 | `PA_LOADCELL_DIAG` | Check the load cell stream: expect about 320 samples/s |
 | `PA_AUTO {rawparams}` | In PRINT_START: auto PA before every print (`pa_auto.cfg`) |
@@ -85,6 +87,28 @@ Your PIRO-LC and PIRO-TAP choices are kept, so going back to Klipper and running
 
 The test needs the nozzle at `min_temp`, all axes homed and Z at `required_z` (20 mm). Apply the result with
 `SET_PRESSURE_ADVANCE ADVANCE=<value>`. All parameters: [Commands](https://github.com/VcikeyTheCoder/piro-air-pa-calibrator/wiki/Commands).
+
+## How PIRO-EDGE balanced finds the PA
+
+Every PA value is 7 to 10 fast/slow pulses (the first is skipped). On the force, smoothed over 10 ms:
+
+- **Dip** after each slow-down: how far the force goes below the slow level in the next 150 ms, as % of the
+  pressure step (+ = it dips: too much PA).
+- **Overshoot** after each speed-up: how far it goes above the fast level (+ = too much PA).
+- From both, the same min / max on a settled stretch is taken away, so sensor noise does not move the edges.
+
+Per run:
+
+- **Fall edge**: a straight line through the dips of the values within 0.012 of it; where it crosses 0.
+- **Rise edge**: the overshoot stays flat below it and grows in a line above it; the knee.
+- **Result** = halfway between them. **±**: the pulses of every value drawn again 500 times.
+
+The search: PA 0, PA_MAX (+0.02 until it both dips and overshoots), then values beside the edges: one dipping
+and one clean value near the fall edge, two values that overshoot above the rise edge, a second clean and
+dipping value. Never closer than 0.003 to a tested value, at most `max_values` (7).
+
+On run 215 (Fibreel PLA, 18 mm³/s, accel 10000): fall edge 0.0500, rise edge 0.0561, result **0.0530 ± 0.0004**
+(PIRO-FALL 0.0548, PIRO-AREA 0.058).
 
 ## Auto PA before every print
 
