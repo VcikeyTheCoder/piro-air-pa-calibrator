@@ -1316,6 +1316,102 @@ def test_auto_stores_flow_ratio():
         try: S(**bad); assert False, bad
         except PAError: pass
 
+def test_rise_edge_crosses_zero():
+    P = [0., .04, .045, .05, .055, .06, .1]
+    O = [-.08] + [-.02 + max(0., p - .052) * 12 for p in P[1:]]
+    k, b, c, knee = analysis.rise_edge(P, O)
+    assert abs(knee - .052) < 2e-4 and abs(c + .02) < 1e-3 and abs(k - (.052 + .02 / 12)) < 3e-4, (k, b, c, knee)
+    # run 228: everything a little over 0, still a flat part and a climb
+    P, O = [0., .0405, .044, .051, .054, .1], [-.05, .0089, .0095, .0137, .0197, .589]
+    assert .049 < analysis.rise_edge(P, O)[0] < .055
+    assert analysis.rise_edge([0., .05, .06, .1], [-.05, .04, .2, .7]) is None      # no flat part
+
+
+def _seg(pa, dip, over, fall=None):
+    return {'idx': 0, 'pa': pa, 'stage': 'upper' if pa == .1 else 'edge', 'piro': {
+        'bal': {'dip': [dip] * 3, 'over': [over] * 3}, 'area': {'pulses': [[0., (pa - .05) * 1000]] * 3}}}
+
+
+def test_edge_next_does_not_give_up():
+    segs = [_seg(0., -.05, -.05), _seg(.1, .8, .6), _seg(.0405, -.06, .03), _seg(.044, -.02, .031),
+            _seg(.051, .08, .05), _seg(.054, .12, .09)]
+    asked = []                                     # no flat value yet: it goes on further down
+    while len(segs) < 9:
+        n = analysis.edge_next(segs, .1)
+        if n['pa'] is None: break
+        asked.append(n['pa']); k = n['pa']
+        segs.append(_seg(k, (k - .0455) * 15, .03 if k < .05 and k > .038 else .015 if k <= .038 else .05 + k))
+    assert min(asked) <= .0375, asked
+
+
+def test_reuse_needs_same_colour():
+    p, bus, store, r = make(tau=0.045, z=5.0)
+    base = dict(apply=1, restrict=0, filament='PLA', reuse_hours=3, filament_type='PLA',
+                filament_brand='Fibreel', test_accel=3000)
+    mk = lambda **k: S(**dict(base, **k))
+    a = mk(color='#80FFFF'); r.auto(Gcmd(), a)
+    n = len(store._ids())
+    g = Gcmd(); r.auto(g, mk(color='#80FFFF')); assert len(store._ids()) == n and 'reused' in g.out[-1]
+    for ch in (dict(color='#FF0000'), dict(color='#80FFFF', filament_brand='X'),
+               dict(color='#80FFFF', test_accel=5000), dict(color='')):
+        before = len(store._ids()); r.auto(Gcmd(), mk(**ch)); assert len(store._ids()) == before + 1, ch
+        r.auto(Gcmd(), a)
+    row = store.list_runs()[0]
+    assert row['color'] == '#80FFFF' and row['filament_brand'] == 'Fibreel'
+
+
+def test_clean_color():
+    from pa_loadcell.settings import clean_color as c
+    assert c('#80ffff') == '#80FFFF' and c('80FFFF') == '#80FFFF' and c('#80FFFF80') == '#80FFFF'
+    assert c('"><script>') == '' and c(None) == '' and c('red') == ''
+
+
+def test_optimizer():
+    import random
+    from pa_loadcell import optimize as O
+    rng = random.Random(4)
+    def run(i, k):
+        segs = []
+        for pa in (0., .1, k - .009, k - .004, k + .003, k + .007, k + .013):
+            g = lambda m, sd: [m + rng.gauss(0, sd) for _ in range(6)]
+            segs.append({'pa': pa, 'piro': {
+                'bal': {'dip': g((pa - (k - .004)) * 14, .01), 'over': g(-.02 + max(0., pa - k - .002) * 12, .01)},
+                'area': {'pulses': [[0., (pa - k) * 1300 + rng.gauss(0, 1)] for _ in range(6)]}}})
+        return {'id': i, 'segments': segs, 'flows': {'fast': 17., 'slow': 1.8}, 'nozzle_temp': 225.,
+                'analysis': {'result': {'pa': k}}, 'pa_method': 'push', 'smooth_time': .02,
+                'settings': {'fast_time': .6, 'slow_time': 1., 'test_accel': 3000.},
+                'prime': {'mm': 60. + i, 'steady': True, 'levels': [300. - 5 * i, 380., 395., 400.]}}
+    from dataclasses import asdict
+    now = asdict(S(cycles=7, prime_steady=1, max_values=7))
+    metas = [run(i, .05 + rng.gauss(0, .001)) for i in range(8)]
+    assert O.suggest(metas[:3], now)['modes'] is None
+    out = O.suggest(metas, now)
+    m = out['modes']
+    for a in O.MODES:
+        assert 4 <= m[a]['cycles'] <= 7 and 5 <= m[a]['max_values'] <= 7 and m[a]['prime_max'] <= 100, m
+        assert m[a]['loss'] <= O.LIMIT[a] + .06 and m[a]['mm'] <= out['now']['mm']
+    assert m['saver']['mm'] <= m['speed']['mm'] <= m['quality']['mm'], m
+    # prime: only lower, never below what an as empty nozzle needed
+    pts = O.prime_points(metas)
+    full = O.need_mm(pts, .75, 100.); empty = O.need_mm(pts, .66, 100.)
+    assert full <= empty <= 100., (full, empty)
+    assert O.need_mm(pts[:3], .7, 100.) is None
+    assert O.prime_cap(pts, 25., 100., 35.) <= 100.
+
+
+def test_smart_prime_only_lowers():
+    from pa_loadcell import optimize as O
+    p, bus, store, r = make(tau=0.045, z=5.0)
+    s = S(prime_steady=1, prime_smart=1, cycles=5)
+    r.prime_past = None; r.prime_mm = 25.
+    assert r._smart_cap(s, 2.405, 300.) == s.prime_max
+    r.prime_past = [(f, mm, True, 400.) for f, mm in ((.9, 60), (.85, 60), (.8, 65), (.7, 75), (.5, 90), (.3, 100))]
+    full, empty = r._smart_cap(s, 2.405, 360.), r._smart_cap(s, 2.405, 100.)
+    assert 25. <= full < empty <= s.prime_max, (full, empty)
+    r.prime_past = [(f, mm, False, l) for f, mm, _, l in r.prime_past]     # all of them needed more
+    assert r._smart_cap(s, 2.405, 360.) > full
+
+
 if __name__ == '__main__':
     import time
     for n, fn in list(globals().items()):

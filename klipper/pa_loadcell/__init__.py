@@ -2,6 +2,7 @@
 # Config: see pa_loadcell.cfg. Runtime data: see README.md.
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import asdict
@@ -9,10 +10,10 @@ from .errors import PAError
 from . import paths
 from .feed import SampleBus
 from .recorder import ManualRecorder
-from .settings import Settings
+from .settings import Settings, clean_color
 from .storage import RunStore
 from .themes import ThemeStore
-from . import cfgfile, fileio, firmware
+from . import cfgfile, fileio, firmware, optimize
 from .testrun import PATestRunner, extruder_info
 
 
@@ -63,6 +64,12 @@ class PALoadCell:
                                desc="Load cell pressure advance sweep")
         gcode.register_command('PA_LOADCELL_DIAG', self.cmd_diag,
                                desc="Check load cell stream and timestamps")
+        # a line of its own in the slicer's start G-code, before print_start:
+        # keeps what the slicer knows (flow, filament, colour) for PA_AUTO
+        self.slicer = {}
+        self.slicer_file = None
+        gcode.register_command('PA_AUTO_SLICER', self.cmd_slicer,
+                               desc="Slicer values for the auto PA test")
         # Webhook endpoints do NOT wait on the G-code mutex, so cancel and
         # record work while a test is running. Moonraker exposes them as
         # printer.pa_loadcell.<name> (JSON-RPC) and /printer/pa_loadcell/<name>.
@@ -75,7 +82,8 @@ class PALoadCell:
                      'tag', 'delete', 'record_start', 'record_stop', 'mark',
                      'cancel', 'export', 'import_begin', 'import_chunk',
                      'import_end', 'reanalyze', 'config_save', 'theme_list',
-                     'theme_save', 'theme_delete', 'tare', 'status'):
+                     'theme_save', 'theme_delete', 'tare', 'status',
+                     'optimize', 'optimize_apply', 'optimize_undo'):
             wh.register_endpoint('pa_loadcell/' + name,
                                  self._wrap(getattr(self, '_wh_' + name)))
 
@@ -110,6 +118,24 @@ class PALoadCell:
         return ''
 
     # -- G-code -------------------------------------------------------
+    def _print_file(self):
+        try:
+            return self.printer.lookup_object('print_stats').get_status(
+                self.reactor.monotonic()).get('filename') or ''
+        except Exception:
+            return ''
+
+    def cmd_slicer(self, gcmd):
+        self.slicer = {str(k).upper(): str(v)[:200] for k, v in
+                       gcmd.get_command_parameters().items()}
+        self.slicer_file = self._print_file()
+
+    def slicer_values(self):
+        """The last PA_AUTO_SLICER line, only for the print it came with."""
+        if self.slicer and self._print_file() != self.slicer_file:
+            self.slicer = {}
+        return self.slicer
+
     def cmd_test(self, gcmd):
         try:
             auto = int(gcmd.get('APPLY', '0') or 0) == 1
@@ -126,6 +152,12 @@ class PALoadCell:
                 fail = self.defaults.fail_pa
             self.runner.fallback(gcmd, fail, str(e))
             return
+        if s.apply and not s.color and gcmd.get('COLOR', None) is None:
+            sl = self.slicer_values()        # an older pa_auto.cfg
+            s.color = clean_color(sl.get('COLOR'))
+            s.filament_type = s.filament_type or sl.get('TYPE', '')[:40]
+            s.filament_brand = s.filament_brand or sl.get('BRAND', '')[:60]
+        self._opt_prime(s)
         if self.rec.active:
             if s.apply:
                 self.runner.fallback(gcmd, s.fail_pa, "a recording is running")
@@ -378,6 +410,9 @@ class PALoadCell:
                              float(v) if isinstance(cur, float) else str(v))
             except (TypeError, ValueError):
                 raise PAError("'%s' must be a number" % k)
+        return self._save_settings(merged, vals)
+
+    def _save_settings(self, merged, vals):
         new = Settings(**merged)
         new.validate()
         path = cfgfile.save(cfgfile.config_path(self.printer,
@@ -386,6 +421,97 @@ class PALoadCell:
                              for k in vals})
         self.defaults = new           # used right away, no restart needed
         return {'saved': path, 'defaults': asdict(new)}
+
+    # -- optimizer (History) ----------------------------------------------
+    # cycles and PA values are for every filament; the prime limit belongs to
+    # the filament it was worked out from (each fills the nozzle differently)
+    OPT_KEYS = ('cycles', 'max_values', 'prime_max', 'prime_smart')
+    OPT_SHARED = ('cycles', 'max_values')
+
+    def _opt_path(self):
+        return os.path.join(self.store.root, 'optimizer.json')
+
+    def _opt_state(self):
+        try:
+            with open(self._opt_path()) as f:
+                st = json.load(f)
+            return st if isinstance(st, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _wh_optimize(self, req):
+        if self.busy():
+            raise PAError("%s: optimize after it" % self.busy())
+        st = self._opt_active()
+        # always compared with the settings before the first mode was applied
+        now = dict(asdict(self.defaults), **(st.get('before') or {}))
+        out = self.store.optimize(req.get_str('filament'), now)
+        if st:
+            own = (st.get('primes') or {}).get(
+                optimize.name_key(req.get_str('filament'))) or {}
+            out['active'] = {'mode': own.get('mode')
+                             if own.get('set') == st.get('set') else None}
+        return out
+
+    def _opt_prime(self, s):
+        """The optimized prime limit of this test's filament. Left alone when
+        PRIME_MAX was changed by hand or given with the test."""
+        st = self._opt_active()
+        own = (st.get('primes') or {}).get(optimize.name_key(s.filament))
+        if not own or not (s.prime_max == self.defaults.prime_max
+                           == st['before'].get('prime_max')):
+            return
+        s.prime_max = max(s.prime_length,
+                          min(s.prime_max, float(own['prime_max'])))
+        s.prime_smart = int(own.get('prime_smart') or s.prime_smart)
+
+    def _opt_active(self):
+        """The applied mode, {} when none or when the settings were changed
+        by hand since."""
+        st = self._opt_state()
+        ok = st.get('mode') and isinstance(st.get('before'), dict) and all(
+            getattr(self.defaults, k, None) == v
+            for k, v in (st.get('set') or {}).items())
+        return st if ok else {}
+
+    def _wh_optimize_apply(self, req):
+        vals, mode = req.get('values', None), req.get_str('mode')
+        if self.busy():
+            raise PAError(self.busy())
+        if mode not in optimize.MODES or not isinstance(vals, dict):
+            raise PAError("Nothing to apply")
+        cur = asdict(self.defaults)
+        st, key = self._opt_active(), optimize.name_key(req.get_str('filament'))
+        before = st.get('before') or {k: cur[k] for k in self.OPT_KEYS}
+        new = {}
+        for k in self.OPT_KEYS:
+            if k not in vals:
+                continue
+            try:
+                new[k] = type(cur[k])(float(vals[k]))
+            except (TypeError, ValueError):
+                raise PAError("'%s' must be a number" % k)
+            if k != 'prime_smart' and new[k] > before[k]:
+                raise PAError("The optimizer only lowers settings")
+        shared = {k: new[k] for k in self.OPT_SHARED if k in new}
+        out = self._save_settings(dict(cur, **shared), shared)
+        primes = dict(st.get('primes') or {})
+        primes[key] = {'mode': mode, 'set': shared,
+                       'prime_max': new.get('prime_max', before['prime_max']),
+                       'prime_smart': new.get('prime_smart', 0)}
+        fileio.atomic_json(self._opt_path(), {
+            'mode': mode, 'set': shared, 'before': before, 'primes': primes,
+            'at': time.strftime('%Y-%m-%d %H:%M:%S')})
+        return dict(out, active={'mode': mode})
+
+    def _wh_optimize_undo(self, req):
+        st = self._opt_active()
+        if not st:
+            raise PAError("Nothing to undo")
+        vals = {k: v for k, v in st['before'].items() if k in self.OPT_KEYS}
+        out = self._save_settings(dict(asdict(self.defaults), **vals), vals)
+        fileio.atomic_json(self._opt_path(), {})
+        return out
 
     # -- custom themes ------------------------------------------------------
     def _wh_theme_list(self, req):
@@ -421,6 +547,7 @@ class PALoadCell:
                 'primary': self.bus.main.kind,
                 'unit': self.bus.unit,
                 'rate': round(self.bus.rate, 1),
+                'slicer': self.slicer_values(),
                 'firmware': self.firmware}
 
     def _wh_status(self, req):

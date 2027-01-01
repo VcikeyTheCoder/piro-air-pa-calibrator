@@ -15,7 +15,7 @@ from pa_loadcell.errors import PAError
 from pa_loadcell import fileio, cfgfile
 
 LIM = {'min_temp': 200, 'required_z': 20, 'z_tol': 0.5, 'timeout': 3}
-D = '/mnt/user-data/attachments/05627bcc-6f43-550a-acab-7fa6df17b8cb/'
+D = os.environ.get('RUN_FILES', '/mnt/user-data/uploads/')     # folder with exported runs (Run_79...)
 
 
 class FakeEddy(tb.LagCell):
