@@ -12,7 +12,9 @@ def run(**params):
     ctx = {k[9:]: ast.literal_eval(v) for k, v in cfg.items(sec) if k.startswith('variable_')}
     env = jinja2.Environment('{%', '%}', '{', '}', extensions=['jinja2.ext.do'])
     info = []
+    sl = params.pop('SL', {})
     ctx.update(params={k: str(v) for k, v in params.items()},
+               printer={'pa_loadcell': {'slicer': {k: str(v) for k, v in sl.items()}}},
                action_respond_info=lambda m: info.append(m) or '')
     out = env.from_string(cfg.get(sec, 'gcode')).render(ctx)
     t = [l.strip() for l in out.split('\n') if l.strip().startswith('PA_LOADCELL_TEST')][0]
@@ -61,6 +63,22 @@ def test_volumetric_speeds_and_switch_off():
     assert f == 12.0
     f, _, _ = run(**dict(FULL, WALL_SPEED=100))                    # parts do not match: slicer x ratio
     assert near(f, GEOM * 0.95)
+
+def test_slicer_line_gives_the_values():
+    # PA_AUTO_SLICER values (klippy strips their quotes), nothing on PA_AUTO itself
+    full = {k: str(v).strip('"') for k, v in FULL.items()}
+    f, t, _ = run(SL=dict(full, TYPE='PLA', BRAND='Fibreel', COLOR='#80FFFF'))
+    assert near(f, GEOM * 0.95), f
+    assert 'FILAMENT="PLA" FILAMENT_TYPE="PLA" FILAMENT_BRAND="Fibreel" COLOR="#80FFFF"' in t, t
+    f, _, _ = run(SL=dict(full), FLOW_RATIO=1)                     # PA_AUTO's own values win
+    assert near(f, GEOM)
+
+def test_orca_names_exist():
+    # only names released OrcaSlicer versions know (2.4 or newer)
+    line = [l for l in open(CFG) if l.startswith('#     PA_AUTO_SLICER')][0]
+    for bad in ('enable_volumetric_speeds', 'filament_max_external_volumetric_speed'):
+        assert bad not in line
+    assert line.count('COLOR="{') == 1
 
 if __name__ == '__main__':
     for n, fn in list(globals().items()):

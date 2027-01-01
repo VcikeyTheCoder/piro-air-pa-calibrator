@@ -21,7 +21,8 @@ import os
 import re
 import shutil
 import time
-from . import analysis
+from . import analysis, optimize
+from .settings import clean_color
 from .errors import PAError
 from .fileio import atomic_json
 
@@ -30,7 +31,7 @@ EXPORT_VERSION = 1
 QUICK_BOOT = 100            # bootstrap draws while a test is still running
 ROW_KEYS = ('id', 'name', 'kind', 'date', 'status', 'filament', 'nozzle_temp',
             'pa_pick', 'notes', 'settings', 'imported', 'auto', 'pa_method',
-            'sensor')
+            'sensor', 'color', 'filament_type', 'filament_brand')
 
 
 def _load(path):
@@ -152,6 +153,11 @@ def clean_meta(meta):
               'method', 'pa_method', 'sensor', 'primary'):
         if meta.get(k) is not None:
             out[k] = _txt(meta[k], 2000 if k == 'notes' else 200)
+    if clean_color(meta.get('color')):
+        out['color'] = clean_color(meta['color'])
+    for k in ('filament_type', 'filament_brand'):
+        if meta.get(k):
+            out[k] = _txt(meta[k], 60)
     for k in ('id', 'nozzle_temp', 'filament_area', 'filament_mm',
               'smooth_time'):
         if _num(meta.get(k)) is not None:
@@ -179,7 +185,8 @@ def clean_meta(meta):
             'applied', 'target_temp', 'wall_flow', 'smooth', 'reused', 'time',
             'last_used')}
         out['auto'].update({k: _txt(au.get(k), 120) for k in (
-            'reason', 'filament', 'pa_method', 'mode')})
+            'reason', 'filament', 'pa_method', 'mode', 'color',
+            'filament_type', 'filament_brand')})
         out['auto']['fallback'] = bool(au.get('fallback'))
     se = meta.get('search')
     if isinstance(se, dict) and isinstance(se.get('steps'), list):
@@ -480,6 +487,31 @@ class RunStore:
                     continue
         return None, None
 
+    # -- past runs of one filament (optimizer, smart prime) ---------------
+    def _same_filament(self, filament, limit):
+        """Ids of the newest finished tests of this filament, any colour,
+        oldest first."""
+        want = optimize.name_key(filament)
+        ids = [r['id'] for r in self.list_runs()
+               if r.get('kind') == 'test' and r.get('status') == 'complete'
+               and not r.get('imported') and want
+               and optimize.name_key(r.get('filament')) == want]
+        return sorted(ids[:limit])
+
+    def past_primes(self, filament, flow, length):
+        ids = self._same_filament(filament, 20)
+        return self.bg(_primes_job, (self.root, ids, flow, length)) \
+            if ids else []
+
+    def optimize(self, filament, now):
+        """Cheaper settings for a filament from its own runs (see
+        optimize.py), worked out in the background."""
+        ids = self._same_filament(filament, 60)
+        if not ids:
+            return {'runs': [], 'n': 0, 'need': optimize.MIN_RUNS,
+                    'modes': None}
+        return self.bg(_optimize_job, (self.root, ids, now))
+
     def finalize(self, rid, status, error=''):
         """End of a run: status, and the full analysis (in the background)."""
         self.busy.add(rid)
@@ -684,6 +716,57 @@ class RunStore:
 
 
 # -- work done in the background process (module level: picklable) -------
+def _primes_job(root, ids, flow, length):
+    """Background: how the past primes of these runs went."""
+    st, ms = RunStore(root), []
+    for rid in ids:
+        try:
+            m = st._meta(rid)
+        except PAError:
+            continue
+        cfg = m.get('settings') or {}
+        if abs(float(cfg.get('prime_flow') or 0) - flow) < 0.1 and \
+                abs(float(cfg.get('prime_length') or 0) - length) < 0.5:
+            ms.append(m)
+    return optimize.prime_points(ms)
+
+
+def _optimize_job(root, ids, now):
+    """Background: the good runs of one filament, grouped by how they were
+    made (temperature, flow, accel, ...); the newest group with enough runs
+    goes to optimize.suggest."""
+    st, groups = RunStore(root), []              # [(conditions, [metas])]
+    for rid in reversed(ids):                    # newest first
+        try:
+            m = st._meta(rid)
+        except PAError:
+            continue
+        c = optimize.conditions(m)
+        ms = next((g for k, g in groups if optimize.same(c, k)), None)
+        if ms is None:
+            ms = []
+            groups.append((c, ms))
+        if (m.get('analysis') or {}).get('edge_v') != analysis.EDGE_VERSION:
+            try:                                 # not opened since the update
+                m = st._reanalyze_inline(rid)
+            except Exception:
+                continue
+        r = (m.get('analysis') or {}).get('result') or {}
+        if r.get('pa') is None or not (r.get('fall') or {}).get('k') or \
+                not (r.get('rise') or {}).get('k'):
+            continue
+        ms.append(m)
+        if len(ms) >= optimize.MAX_RUNS:
+            break
+    ref, ms = next((g for g in groups if len(g[1]) >= optimize.MIN_RUNS),
+                   groups[0] if groups else (None, []))
+    ms = ms[::-1]
+    area = float(ms[-1].get('filament_area') or 2.405) if ms else 2.405
+    out = optimize.suggest(ms, now, area)
+    out['cond'] = ref
+    return out
+
+
 def _reanalyze_job(root, rid, skip_first, mode):
     return RunStore(root)._reanalyze_inline(rid, skip_first, mode)
 

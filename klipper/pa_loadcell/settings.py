@@ -26,6 +26,7 @@ Auto PA (PA_AUTO in pa_auto.cfg, before a print): APPLY=1 sets the result as
 Klipper's PA and never stops the print (a poor result, a failure or a cancel
 applies FAIL_PA); REUSE_HOURS reuses a matching recent auto result instead of
 testing; RESTRICT=0 runs where the nozzle is (no Z check, no moves)."""
+import re
 from dataclasses import dataclass, fields
 from .errors import PAError
 
@@ -37,6 +38,13 @@ OBSOLETE = ('sweeps', 'extrude_len', 'slow_speed', 'fast_speed', 'settle',
 SEARCH_TYPICAL = 7          # PA values a search usually needs
 SEARCH_MAX_TRAINS = 14      # hard stop for one search
 AREA_WINDOW = 0.15
+
+
+def clean_color(x):
+    """'#80ffff', '80FFFF' or '#80FFFFFF' (with alpha) -> '#80FFFF'; anything
+    else -> '' (no colour known)."""
+    m = re.fullmatch(r'#?([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?', str(x or '').strip())
+    return '#' + m.group(1).upper() if m else ''
 
 
 @dataclass
@@ -78,6 +86,10 @@ class Settings:
     restrict: int = 1             # 0 = run where the nozzle is, no Z check
     flow_ratio: float = 1.0       # auto PA: slicer flow ratio already in fast_flow (stored only)
     slicer_flow: float = 0.0      # auto PA: outer wall flow the slicer sent, before it (stored only)
+    prime_smart: int = 0          # 1 = prime less when the first piece shows the nozzle is already full
+    color: str = ""               # auto PA: filament colour from the slicer, #RRGGBB (stored, reuse)
+    filament_type: str = ""       # auto PA: PLA, ABS, ... (stored, reuse)
+    filament_brand: str = ""      # auto PA: brand from the filament profile (stored, reuse)
 
     @classmethod
     def from_config(cls, config):
@@ -98,6 +110,7 @@ class Settings:
             prime_rest=g('prime_rest', 1., minval=0.),
             prime_steady=config.getint('prime_steady', 1, minval=0, maxval=1),
             prime_max=g('prime_max', 100., above=0.),
+            prime_smart=config.getint('prime_smart', 0, minval=0, maxval=1),
             rest_time=g('rest_time', 0.3, minval=0.),
             max_filament=g('max_filament', 400., above=0.),
             skip_first=config.getint('skip_first_pulse', 1, minval=0,
@@ -145,6 +158,9 @@ class Settings:
         s.mode = str(s.mode).strip().lower()
         if s.mode == 'fit':                  # older name
             s.mode = 'area'
+        s.color = clean_color(s.color)
+        s.filament_type = ' '.join(str(s.filament_type).split())[:40]
+        s.filament_brand = ' '.join(str(s.filament_brand).split())[:60]
         s.validate()
         return s
 
@@ -175,6 +191,8 @@ class Settings:
                 max(self.prime_length, 1.) <= self.prime_max <= 500:
             raise PAError("PRIME_MAX must be at least PRIME_LENGTH and at "
                           "most 500 mm")
+        if self.prime_smart not in (0, 1):
+            raise PAError("PRIME_SMART must be 0 or 1")
         if self.prime_rest < 0 or self.rest_time < 0:
             raise PAError("PRIME_REST and REST_TIME must be >= 0")
         if self.skip_first not in (0, 1):

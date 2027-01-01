@@ -29,7 +29,7 @@ MODE=edge (default, PIRO-EDGE balanced; analysis.edge_balanced):
   2. estimates of the two edges: the fall edge from the dip line (before
      there is one: one dipping value stepped back along DIP_SLOPE, or the
      fall area crossing less FALL_GAP), the rise edge from the overshoot
-     knee (before there is one: the fall edge + RISE_GAP)
+     line's zero (before there is one: the fall edge + RISE_GAP)
   3. values beside them, the most needed first: one dipping and one clean
      value near the fall edge, two values that overshoot above the rise
      edge, a second clean and dipping value, one flat value below the rise
@@ -68,6 +68,8 @@ from dataclasses import asdict
 from .errors import PAError
 from . import analysis
 from . import firmware
+from . import optimize
+from .settings import clean_color
 
 DEFAULT_AREA = math.pi * 0.875 ** 2      # 1.75 mm filament
 AREA_OFFSETS = (0.004, 0.010, 0.007, 0.013, 0.015)   # from the estimate
@@ -312,6 +314,8 @@ class PATestRunner:
         if self.state != 'idle':
             raise PAError("Test already running")
         self._kalico_method(gcmd, s)
+        self.prime_past = self._past_primes(s) if s.prime_steady and \
+            s.prime_smart else None
         if not s.restrict:              # where the nozzle is now
             pos = self.toolhead.get_position()
             s.test_x = s.park_x = round(pos[0], 3)
@@ -342,6 +346,8 @@ class PATestRunner:
         self.orig_lim = orig_lim
         self.run_id = self.store.new_run('test', {
             'filament': s.filament, 'nozzle_temp': round(temp, 1),
+            'color': s.color, 'filament_type': s.filament_type,
+            'filament_brand': s.filament_brand,
             'settings': asdict(s), 'method': 'PIRO-EDGE',
             'filament_area': round(area, 4),
             'leg_mm': {'fast': round(fast_mm, 4), 'slow': round(slow_mm, 4)},
@@ -508,6 +514,9 @@ class PATestRunner:
                     'flow_ratio': round(s.flow_ratio, 4),
                     'slicer_flow': round(s.slicer_flow, 3),
                     'mode': s.mode,
+                    'color': s.color, 'filament_type': s.filament_type,
+                    'filament_brand': s.filament_brand,
+                    'accel': round(s.test_accel, 1),
                     'smooth': round(sm, 4), 'reused': 0})
             except Exception:
                 pass
@@ -574,7 +583,16 @@ class PATestRunner:
             return None
         if name(a.get('filament')) != name(s.filament):
             return None
+        # another colour, type or brand under the same profile name is
+        # another filament: test again
+        if clean_color(a.get('color')) != s.color or \
+                name(a.get('filament_type')) != name(s.filament_type) or \
+                name(a.get('filament_brand')) != name(s.filament_brand):
+            return None
         if abs(float(a.get('target_temp', -999)) - target) > 2.:
+            return None
+        ac = a.get('accel')                  # not stored before v0.9.2
+        if ac and abs(float(ac) - s.test_accel) > 0.05 * s.test_accel:
             return None
         wf = float(a.get('wall_flow', 0))
         if abs(wf - s.fast_flow) > 0.05 * s.fast_flow:
@@ -583,6 +601,30 @@ class PATestRunner:
                 abs(float(a.get('smooth', 0)) - sm) > 1e-4:
             return None
         return rid, a
+
+    def _past_primes(self, s):
+        """Primes of past runs of this filament (optimize.prime_points), read
+        in the background. Never stops a test."""
+        try:
+            return self.store.past_primes(s.filament, s.prime_flow,
+                                          s.prime_length)
+        except Exception:
+            return None
+
+    def _smart_cap(self, s, area, level):
+        """PRIME_SMART: the first prime piece shows how full the nozzle is
+        (its force against the settled force of past runs of this filament).
+        -> the most this prime may push, never above PRIME_MAX. What PA 0
+        pushes anyway counts too."""
+        pts = self.prime_past
+        if not pts:
+            return s.prime_max
+        ref = sorted(p[3] for p in pts)[len(pts) // 2]
+        need = optimize.need_mm(pts, min(1., level / ref), s.prime_max) \
+            if ref > 0 else None
+        if need is None:
+            return s.prime_max
+        return min(s.prime_max, max(need - s.per_pa_mm(area), self.prime_mm))
 
     def _log_leg(self, t0, t1, flow, name):
         self.leg_seq += 1
@@ -650,11 +692,11 @@ class PATestRunner:
         if base is None:
             smp = self._collect(col, b0 + 0.1, b1)
             base = sum(x[1] for x in smp) / len(smp)
-        levels, done = [], False
+        levels, done, cap = [], False, s.prime_max
         pend = [push(chunk)] if self.prime_mm + chunk <= s.prime_max + 1e-6 \
             else []
         while pend and not self.cancel_flag:
-            if self.prime_mm + chunk <= s.prime_max + 1e-6:
+            if self.prime_mm + chunk <= cap + 1e-6:
                 pend.append(push(chunk))              # keep the extruder busy
             t0, t1 = pend.pop(0)
             smp = self._collect(col, t0 + 0.3 * (t1 - t0), t1)
@@ -662,6 +704,8 @@ class PATestRunner:
             m = sum(f) / len(f)
             sd = math.sqrt(sum((x - m) ** 2 for x in f) / max(1, len(f) - 1))
             levels.append(abs(m - base))
+            if len(levels) == 1 and s.prime_smart:
+                cap = self._smart_cap(s, area, levels[0])
             tol = max(0.03 * levels[-1], 3. * sd / math.sqrt(len(f)))
             if len(levels) >= 3 and all(
                     abs(levels[-i] - levels[-i - 1]) <= tol for i in (1, 2)):
@@ -670,10 +714,14 @@ class PATestRunner:
         self.prime_info = {'mm': round(self.prime_mm, 1), 'steady': done,
                            'levels': [round(x, 1) for x in levels],
                            'sign': self.bus.main.sign}
+        if cap < s.prime_max:
+            self.prime_info['cap'] = round(cap, 1)
         if gcmd is not None:
             gcmd.respond_info(
                 "PIRO-EDGE: prime %.0f mm, %s" % (
                     self.prime_mm, "pressure steady" if done else
+                    "enough for this nozzle (PA 0 fills the rest)"
+                    if cap < s.prime_max else
                     "PRIME_MAX reached, pressure still rising"))
 
     def _eddy_signs(self, items, col, b0, b1, t0, t1, gcmd):
@@ -1100,8 +1148,9 @@ class PATestRunner:
             # PA 0 once (PRIME_STEADY fills an empty nozzle first)
             say("reference PA 0")
             measure(0., 'reference')
+            self._check_prime(segs[-1]['piro'])
             if edge:
-                self._edge_search(s, segs, measure, bal, snap, say)
+                self._edge_search(s, segs, measure, bal, say)
             else:
                 self._area_search(s, segs, measure, balance, snap, say)
         except _Cancelled:
@@ -1112,7 +1161,19 @@ class PATestRunner:
         # finalised (in the background), see run()
         say("measuring done, analysing")
 
-    def _edge_search(self, s, segs, measure, bal, snap, say):
+    def _check_prime(self, sc):
+        """A prime that stopped early and a PA 0 whose force still climbs:
+        remembered, so the next run of this filament primes more."""
+        pi = self.prime_info
+        if pi and not pi.get('steady') and \
+                (sc.get('spread') or 0) > analysis.STILL_RISING:
+            pi['short'] = True
+            try:
+                self.store.update_meta(self.run_id, {'prime': pi})
+            except Exception:
+                pass
+
+    def _edge_search(self, s, segs, measure, bal, say):
         """MODE=edge after the reference: PA_MAX (+UPPER_STEP) until the
         force dips after the slow-down and overshoots after the speed-up,
         then values beside the two edges (see the top of this file)."""
@@ -1128,66 +1189,14 @@ class PATestRunner:
                 raise PAError("No dip and overshoot up to PA %.3f. Check the "
                               "filament path or raise PA_LIMIT"
                               % (k - s.upper_step))
-        top, near, omin = k, analysis.BAL_NEAR, analysis.BAL_OVER_MIN
-        count = lambda: len({round(g['pa'], 6) for g in segs})
-        while count() < s.max_values:
-            fe, re_, M = analysis.edge_targets(segs)
-            pas = sorted(p for p in M if p > 0)
-            if fe is None:
-                # one dipping value: step back along the usual dip slope;
-                # none yet (only PA_MAX): the fall area crossing, less the
-                # usual gap between it and the fall edge
-                dipping = [p for p in pas if M[p][0] > 0 and p < top]
-                if dipping:
-                    p = min(dipping)
-                    fe = p - M[p][0] / analysis.DIP_SLOPE
-                else:
-                    ae = analysis.area_estimate(segs, 'fall')
-                    fe = ae - analysis.FALL_GAP if ae is not None else top / 2
-            fe = min(max(fe, 0.002), top)
-            if re_ is None:
-                re_ = fe + analysis.RISE_GAP
-            est = 0.5 * (fe + re_)
-            self.search['prediction'] = round(est, 5)
-            f_below = sum(1 for p in pas if M[p][0] < 0 and p >= fe - near)
-            f_above = sum(1 for p in pas if M[p][0] > 0 and p <= fe + near)
-            r_above = sum(1 for p in pas if M[p][1] > omin
-                          and p <= re_ + 0.02)
-            r_flat = sum(1 for p in pas if M[p][1] <= omin)
-            needs = []
-            if f_above < 1:
-                needs.append((fe, (0.004, 0.006, 0.008)))
-            if f_below < 1:
-                needs.append((fe, (-0.003, -0.005, -0.007)))
-            if r_above < 2:
-                needs.append((re_, (0.003, 0.006, 0.009) if r_above == 0
-                              else (0.007, 0.010, 0.005)))
-            if f_below < 2:
-                # not far below: there the dip flattens towards PA 0's and
-                # would pull the line (and the answer) low
-                needs.append((fe, (-0.006, -0.008, -0.005)))
-            if f_above < 2:
-                needs.append((fe, (0.008, 0.006, 0.010)))
-            if r_flat < 1:
-                needs.append((re_, (-0.004, -0.006)))
-            if not needs:
-                break
-            x = None
-            taken = [0.] + pas + [top]
-            for base, offs in needs:
-                for o in offs:
-                    c = snap(base + o)
-                    if 0 < c < top and all(abs(c - p) >= AREA_GAP - 1e-9
-                                           for p in taken):
-                        x = c
-                        break
-                if x is not None:
-                    break
-            if x is None:
+        while len({round(g['pa'], 6) for g in segs}) < s.max_values:
+            n = analysis.edge_next(segs, k)
+            self.search['prediction'] = round(n['est'], 5)
+            if n['pa'] is None:
                 break
             say("estimate %.4f (fall edge %.4f, rise edge %.4f)"
-                % (est, fe, re_))
-            measure(x, 'edge', pred=round(est, 5))
+                % (n['est'], n['fall'], n['rise']))
+            measure(n['pa'], 'edge', pred=round(n['est'], 5))
         fe, _, M = analysis.edge_targets(segs)
         pas = sorted(p for p in M if p > 0)
         if fe is None and pas and all(M[p][0] > 0 for p in pas):

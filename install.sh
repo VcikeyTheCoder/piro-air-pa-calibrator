@@ -355,6 +355,8 @@ for i, l in enumerate(lines):
 newl = {key(l): l for l in open(new).read().split('\n') if key(l)}
 moved = []
 for k, olds in OLD_DEFAULTS.items():              # untouched old default -> new
+    if k == 'cycles' and 'prime_smart' in have:   # v0.9.2 or newer: the optimizer may have set it
+        continue
     for i, l in enumerate(lines):
         m = re.match(r'^%s\s*:\s*([^\s#]+)' % k, l)
         if key(l) == k and m and m.group(1) in olds and k in newl and newl[k] != l:

@@ -382,8 +382,10 @@ def _line(xs, ys, ws):
 # Per run (edge_balanced):
 #   * fall edge: the PA where the mean dip is 0, a straight line through the
 #     values within BAL_NEAR of it (further out the dip curve bends)
-#   * rise edge: where the overshoot starts. Below it the overshoot stays
-#     flat near 0, above it it grows in a line: the knee of a flat + line fit
+#   * rise edge: the PA where the overshoot is 0, the same rule. Below it the
+#     overshoot is flat (usually about -2 %: the force does not reach the fast
+#     level in time), above it it climbs in a line: a flat + line fit, and the
+#     edge is where that line crosses 0
 #   * the result is halfway: as much too high for the slow-down as too low
 #     for the speed-up. Edges only (where a dip or an overshoot starts), so it
 #     sits below the area rules
@@ -392,11 +394,12 @@ BAL_SMOOTH = 0.010      # s, moving mean
 BAL_WIN = 0.15          # s looked at after each speed change
 BAL_NEAR = 0.012        # values this close to the fall edge are in its line
 BAL_OVER_MIN = 0.005    # overshoot above this (0.5 % of the step) counts
+BAL_FLAT_MAX = 0.02     # a flat part higher than this is an overshoot already
 DIP_SLOPE = 15.0        # dip per 1.0 PA near the fall edge (search prior)
 FALL_GAP = 0.006        # fall area crossing - fall edge (search prior)
-RISE_GAP = 0.004        # rise edge - fall edge (search prior)
+RISE_GAP = 0.008        # rise edge - fall edge (search prior)
 BOOT = 500              # bootstrap resamples (EDGE and AREA)
-EDGE_VERSION = 2        # 2 = balanced (older runs are re-scored once)
+EDGE_VERSION = 3        # 2 = balanced, 3 = rise edge at 0 (older runs are re-scored once)
 
 
 def balance_pulses(t, f, markers, skip_first=True, w=BAL_SMOOTH, win=BAL_WIN):
@@ -498,43 +501,39 @@ def fall_edge(P, D, guess=None):
 
 
 def rise_edge(P, O):
-    """Where the overshoot O starts: knee of a flat + line fit ->
-    (k, slope, flat level) or None. Needs a value at or below the knee and
-    two values that overshoot."""
-    pts = [(p, o) for p, o in zip(P, O) if p > 0]
-    if sum(1 for _, o in pts if o > BAL_OVER_MIN) < 2 or \
-            not any(o <= BAL_OVER_MIN for _, o in pts):
+    """PA where the overshoot O is 0 -> (k, slope, flat level, knee) or None.
+    Below it the overshoot is flat (the force does not reach the fast level
+    in time, usually about -2 %), above it it climbs in a straight line: a
+    flat + line fit finds both, and k is where the line crosses 0, the same
+    rule as the fall edge. Needs two values that overshoot and a flat level
+    that is not an overshoot itself."""
+    pts = sorted((p, o) for p, o in zip(P, O) if p > 0)
+    if len(pts) < 3 or sum(1 for _, o in pts if o > BAL_OVER_MIN) < 2:
         return None
-    xs = [p for p, _ in pts]
-
-    def sse(k0):
-        lo = [o for p, o in pts if p <= k0]
-        hi = [(p - k0, o) for p, o in pts if p > k0]
-        if not lo or len(hi) < 2:
-            return None
-        c = sum(lo) / len(lo)
-        hh = sum(x * x for x, _ in hi)
-        b = sum(x * (o - c) for x, o in hi) / hh if hh > 0 else 0.
-        if b <= 0:
-            return None
-        e = sum((o - c) ** 2 for o in lo) + \
-            sum((o - c - b * x) ** 2 for x, o in hi)
-        return e, b, c
     best = None
-    k0, top = min(xs), max(xs)
-    while k0 < top:
-        r = sse(k0)
-        if r and (best is None or r[0] < best[0]):
-            best = (r[0], k0, r[1], r[2])
-        k0 += 0.0002
-    if best is None:
-        return None
-    for i in range(-10, 11):                # finer around the best
-        x = best[1] + i * 0.00002
-        r = sse(x)
-        if r and r[0] < best[0]:
-            best = (r[0], x, r[1], r[2])
-    return best[1], best[2], best[3]
+    for i in range(1, len(pts) - 1):            # flat: pts[:i], line: pts[i:]
+        lo, hi = pts[:i], pts[i:]
+        c = sum(o for _, o in lo) / i
+        e0 = sum((o - c) ** 2 for _, o in lo)
+        left, right = lo[-1][0], hi[0][0]
+        knees = [left, right]
+        f = _line([p for p, _ in hi], [o for _, o in hi], [1.] * len(hi))
+        if f and f[1] > 0:
+            x = (c - f[0]) / f[1]               # where that line meets the flat
+            if left < x < right:
+                knees = [x]
+        for k0 in knees:
+            hh = sum((p - k0) ** 2 for p, _ in hi)
+            sl = sum((p - k0) * (o - c) for p, o in hi) / hh if hh > 0 else 0.
+            if sl <= 0:
+                continue
+            e = e0 + sum((o - c - sl * (p - k0)) ** 2 for p, o in hi)
+            if best is None or e < best[0]:
+                best = (e, k0, sl, c)
+    if best is None or best[3] > BAL_FLAT_MAX:
+        return None                             # already climbing: no flat
+    _, knee, sl, c = best
+    return knee - c / sl, sl, c, knee
 
 
 def _bal_means(by, pas, draw=None):
@@ -562,6 +561,70 @@ def edge_targets(segments):
             {p: (d, o) for p, d, o in zip(pas, D, O)})
 
 
+EDGE_GAP = 0.003        # two tested values are never closer than this
+
+
+def pa_snap(x):
+    """PA values are tested on a 0.0005 grid."""
+    return max(0.0005, round(x * 2000.) / 2000.)
+
+
+def edge_next(segments, top):
+    """The PIRO-EDGE search, one step: what to test next after PA 0 and the
+    upper value `top` -> {'pa': PA or None (done), 'est', 'fall', 'rise'}.
+    Wanted: two dipping and two clean values beside the fall edge, two that
+    overshoot and one that does not beside the rise edge. When the usual
+    places for a value that is still missing are taken, the search moves
+    further out instead of giving up."""
+    fe, re_, M = edge_targets(segments)
+    pas = sorted(p for p in M if p > 0)
+    if fe is None:
+        # one dipping value: step back along the usual dip slope; none yet
+        # (only the upper value): the fall area crossing, less the usual gap
+        dipping = [p for p in pas if M[p][0] > 0 and p < top]
+        if dipping:
+            p = min(dipping)
+            fe = p - M[p][0] / DIP_SLOPE
+        else:
+            ae = area_estimate(segments, 'fall')
+            fe = ae - FALL_GAP if ae is not None else top / 2
+    fe = min(max(fe, 0.002), top)
+    if re_ is None:
+        re_ = fe + RISE_GAP
+    f_below = sum(1 for p in pas if M[p][0] < 0 and p >= fe - BAL_NEAR)
+    f_above = sum(1 for p in pas if M[p][0] > 0 and p <= fe + BAL_NEAR)
+    r_above = sum(1 for p in pas if M[p][1] > BAL_OVER_MIN and p > re_
+                  and p <= re_ + 0.02)
+    r_flat = sum(1 for p in pas if p < re_ and M[p][1] <= BAL_FLAT_MAX)
+    far = lambda sign: tuple(sign * 0.001 * i for i in range(3, 21))
+    needs = []
+    if f_above < 1:
+        needs.append((fe, (0.004, 0.006, 0.008) + far(1)))
+    if f_below < 1:
+        needs.append((fe, (-0.003, -0.005, -0.007) + far(-1)))
+    if r_above < 2:
+        needs.append((re_, ((0.003, 0.006, 0.009) if r_above == 0
+                            else (0.006, 0.009, 0.004)) + far(1)))
+    if f_below < 2:
+        # not far below: there the dip flattens towards PA 0's and would
+        # pull the line (and the answer) low
+        needs.append((fe, (-0.006, -0.008, -0.005)))
+    if f_above < 2:
+        needs.append((fe, (0.008, 0.006, 0.010)))
+    if r_flat < 1:
+        needs.append((re_, (-0.004, -0.006) + far(-1)))
+    taken = [0.] + pas + [top]
+    out = {'pa': None, 'est': 0.5 * (fe + re_), 'fall': fe, 'rise': re_}
+    for base, offs in needs:
+        for o in offs:
+            c = pa_snap(base + o)
+            if 0 < c < top and all(abs(c - p) >= EDGE_GAP - 1e-9
+                                   for p in taken):
+                out['pa'] = c
+                return out
+    return out
+
+
 def edge_balanced(segments, boot=BOOT):
     """PIRO-EDGE balanced over everything measured -> dict with pa, unc,
     grade, why, warnings, the two edges and the points."""
@@ -585,16 +648,16 @@ def edge_balanced(segments, boot=BOOT):
     else:
         out['fall']['why'] = ('No dip up to PA %.3f' % max(pas)
                               if max(D) <= 0 else
-                              'No clean value below the dip' if min(
+                              'Every value tested already dips' if min(
                                   d for p, d in zip(pas, D) if p > 0) >= 0
-                              else 'No straight dip line')
+                              else 'The dip does not grow steadily with PA')
     if re_:
         out['rise'] = {'k': round(re_[0], 5), 'slope': round(re_[1], 3),
-                       'level': round(re_[2], 4)}
+                       'level': round(re_[2], 4), 'knee': round(re_[3], 5)}
     else:
-        out['rise']['why'] = ('Fewer than 2 values overshoot'
+        out['rise']['why'] = ('Too few values overshoot'
                               if sum(1 for o in O if o > BAL_OVER_MIN) < 2
-                              else 'No value below the overshoot')
+                              else 'Every value tested already overshoots')
     if not fe and not re_:
         out['why'] = out['fall']['why']
         return out
@@ -624,31 +687,34 @@ def edge_balanced(segments, boot=BOOT):
         why = ('Halfway between the fall edge %.4f and the rise edge %.4f'
                % (fe[0], re_[0]))
         if re_[0] < fe[0] - 0.003:
-            W.append('Overshoot starts below the dip (rise edge %.4f, fall '
+            W.append('Overshoot starts before the dip (rise edge %.4f, fall '
                      'edge %.4f)' % (re_[0], fe[0]))
     elif fe:
         k, se = fe[0], sd(F)
         why = 'Fall edge %.4f (no rise edge: %s)' % (k, out['rise']['why'])
-        W.append('Rise edge not found: the result is the fall edge. Raise '
-                 'PA_MAX or test higher values')
+        W.append('Rise edge not found, so the result is the fall edge. '
+                 'Try a higher PA max')
     else:
         k, se = re_[0], sd(R)
         why = 'Rise edge %.4f (no fall edge: %s)' % (k, out['fall']['why'])
-        W.append('Fall edge not found: the result is the rise edge')
+        W.append('Fall edge not found, so the result is the rise edge')
     if se is None:
         se = 0.002
     se = max(se, 0.0002)
     if fe and not any(d < 0 for p, d in zip(pas, D)
                       if p > 0 and abs(p - fe[0]) <= BAL_NEAR):
-        W.append('No clean value near the fall edge; line extended')
+        W.append('No value without a dip close to the fall edge, so the '
+                 'result is less certain')
     pts = [p for p in pool(segments) if abs(p['pa'] - k) <= 0.02]
     snr = [p['snr'] for p in pts if p.get('snr')]
     if snr and min(snr) < 15:
-        W.append('Weak signal (SNR %.0f). Raise fast_flow or cycles'
+        W.append('Weak signal (SNR %.0f). Try a higher fast flow or more '
+                 'cycles'
                  % min(snr))
     dr = [abs(p['drift']) for p in pts]
     if dr and max(dr) > 0.15:
-        W.append('Baseline drift %.0f%% of step. Check load cell mounting'
+        W.append('The load cell drifted by %.0f%% of the push. Check its '
+                 'mounting'
                  % (100 * max(dr)))
     lvl = 0 if se <= max(0.0015, 0.04 * k) else \
         1 if se <= max(0.003, 0.08 * k) else 2
@@ -970,9 +1036,9 @@ def piro_area(segments, boot=BOOT, part='both'):
         W.append('One value moves the result by %.4f' % t['influence'])
     ref = [sg for sg in segments if sg.get('stage') == 'reference'
            and (sg.get('piro') or {}).get('spread')]
-    if ref and ref[-1]['piro']['spread'] > 1.35:
+    if ref and ref[-1]['piro']['spread'] > STILL_RISING:
         W.append('Pressure still rising at PA 0 (nozzle not full). '
-                 'Use prime_steady')
+                 'Turn on Prime until steady')
     above = sum(1 for p in by if k < p <= k + AREA_NEAR)
     below = sum(1 for p in by if k - AREA_NEAR <= p < k)
     if above < 2 or below < 2:
@@ -993,10 +1059,11 @@ def piro_area(segments, boot=BOOT, part='both'):
 
 
 RULES = ('fall', 'area', 'edge')
+STILL_RISING = 1.35     # spread of the PA 0 pulses: the nozzle was still filling
 # warnings shown with the result that do not lower its grade
 NOTE_ONLY = ('Pressure still rising at PA 0',
              'Speed-up and slow-down areas disagree',
-             'Overshoot starts below the dip')
+             'Overshoot starts before the dip')
 
 
 def grading(warnings):
